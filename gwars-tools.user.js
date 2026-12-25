@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      4.43
+// @version      4.44
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -57,7 +57,8 @@ var GW_CONFIG = {
   mercProf:      8,    // уровень профессии наёмника
   coordRanges: 'грены 34 36; пули 38 40; авто 42 44; снипы 42 44; ПП 39 41', // для координатора: группы дальностей
   weaponRange: 0,      // дальность своего оружия вручную (0 — определять самому)
-  navRate: 9,          // скорость зарядки навигатора, единиц в минуту
+  // скорость зарядки навигатора, единиц в минуту: до 8 января 2027 00:00 (по Москве) — 18, потом снова 9
+  navRate: Date.now() < Date.UTC(2027, 0, 7, 21) ? 18 : 9,
   autoItemBelow: 90,   // авто-галочка предмета, если шанс налёта ниже этого %
   rentWatch:     ['БелАЗ'], // аренда с базы, о которой напоминать (часть названия; можно добавить ещё)
 };
@@ -68,6 +69,11 @@ var GW_DEFAULTS = { settings: Object.assign({}, GW_SETTINGS), config: JSON.parse
 (function () {
   let p = {};
   try { p = JSON.parse(localStorage.getItem('gw_prefs') || '{}') || {}; } catch (e) {}
+  // вписанное вручную значение, равное временному, не храним: иначе 18 осталось бы и после 8 января
+  if (p.config && p.config.navRate === 18 && GW_CONFIG.navRate === 18) {
+    delete p.config.navRate;
+    try { localStorage.setItem('gw_prefs', JSON.stringify(p)); } catch (e) {}
+  }
   for (const k in p.settings || {}) if (k in GW_SETTINGS && typeof p.settings[k] === 'boolean') GW_SETTINGS[k] = p.settings[k];
   for (const k in p.config || {}) {
     if (!(k in GW_CONFIG)) continue;
