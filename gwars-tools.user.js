@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      4.56
+// @version      4.57
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -161,6 +161,14 @@ var GW_ME = (function () {
     const out = JSON.stringify(st);
     if (out !== raw) { try { localStorage.setItem(KEY, out); } catch (e) {} }   // пишем, только если что-то изменилось
   }
+  // До 4.57 счётчик ручных боёв был один на браузер — отдаём его текущему персонажу
+  try {
+    const old = st.id && localStorage.getItem('gw_ofights');
+    if (old) {
+      if (!localStorage.getItem('gw_ofights_' + st.id)) localStorage.setItem('gw_ofights_' + st.id, old);
+      localStorage.removeItem('gw_ofights');
+    }
+  } catch (e) {}
   return { id: st.id || 0, nick: st.nick || '', npc: st.npc || [] };
 })();
 
@@ -3340,14 +3348,14 @@ var GW_WRANGE = (function () {
 // Бои навигатора не считаем: в строке начала боя у них «(Бой в секторе …, навигатор)»,
 // а ещё игра показывает их списком на странице Outland — эти номера тоже запоминаем.
 // Строка «Ручных боёв за сутки: N / 1000» — над «Предметов с собой», с 1000 — красная.
-// Сутки — по серверному времени (UTC+3). Хранится в localStorage gw_ofights.
+// Сутки — по серверному времени (UTC+3). Хранится в localStorage gw_ofights_<ID>, у каждого персонажа свой.
 (function () {
   'use strict';
   if (!GW_SETTINGS.outlandFights) return;
   const path = location.pathname;
   const isWalk = /^\/walk(\.\w+)?\.php$/.test(path);
   if (!isWalk && path !== '/warlog.php') return;
-  const KEY = 'gw_ofights';
+  const KEY = 'gw_ofights' + (GW_ME.id ? '_' + GW_ME.id : '');
   const LIMIT = 1000;
   const today = () => new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
   function load() {
@@ -3597,6 +3605,9 @@ var GW_WRANGE = (function () {
   function save(s) {
     const ids = Object.keys(s.pay);
     if (ids.length > 100) ids.sort((a, b) => s.pay[a][1] - s.pay[b][1]).slice(0, ids.length - 100).forEach((k) => delete s.pay[k]);
+    // at — когда запись изменилась: по нему облако выбирает, на каком устройстве данные свежее
+    const was = load().job[me], j = s.job[me], bare = (x) => JSON.stringify(Object.assign({}, x, { at: 0 }));
+    if (j) j.at = was && bare(was) === bare(j) ? was.at || 0 : Date.now();
     try { localStorage.setItem(KEY, JSON.stringify(s)); } catch (e) {}
   }
   // ближайшая выдача: зарплата раз в час в минуту min
@@ -3739,7 +3750,7 @@ var GW_WRANGE = (function () {
       if (done) {
         s.job[me].done = 1;
         const w = /(?:работали в|^\s*В)\s+\d{1,2}:(\d\d)/.exec(t);                          // минута выдачи понемногу сдвигается
-        if (w) s.pay[id] = [+w[1], Date.now()];
+        if (w && !(s.pay[id] && s.pay[id][0] === +w[1])) s.pay[id] = [+w[1], Date.now()];
       }
       save(s);
       return;
@@ -3984,9 +3995,10 @@ var GW_WRANGE = (function () {
 // а в мобильной версии ещё и в боковом меню (звёздочка в шапке) на любой странице.
 // Открыть можно и с любой страницы по адресу me.php#gw-settings, и из настроек подсветки в Outland.
 // Здесь: включение и выключение частей, общие параметры, перенос настроек и статистики
-// операций на другое устройство (строкой через буфер обмена — без серверов и сторонних сайтов).
+// операций на другое устройство (файлом или строкой) и облако — синхронизация через свой GitHub Gist (по желанию).
 (function () {
   'use strict';
+  let panel = null, bg = null, note = null, cssEl = null;
   const PREFS = 'gw_prefs';
   const STATS = 'gw_ops_stats_v1';
   // Что переносится вместе с настройками (данные отдельных боёв и метки устройства — нет)
@@ -4053,7 +4065,16 @@ var GW_WRANGE = (function () {
 
   // ---------- сохранение: храним только отличия от значений по умолчанию ----------
   const cur = { settings: Object.assign({}, GW_SETTINGS), config: JSON.parse(JSON.stringify(GW_CONFIG)) };
-  let dirty = false;
+  let dirty = false, fields = [];
+  // Настройки пришли из облака — чтобы панель показала и потом сохранила уже их
+  function readCur() {
+    const p = jget(PREFS, {}), pick = (def, own) => Object.assign(JSON.parse(JSON.stringify(def)), own || {});
+    cur.settings = pick(GW_DEFAULTS.settings, p.settings);
+    cur.config = pick(GW_DEFAULTS.config, p.config);
+    fields.forEach((f) => f());                      // панель открыта — показываем новые значения
+    dirty = true;
+    if (note) note.style.display = '';
+  }
   function savePrefs() {
     const out = { settings: {}, config: {} };
     for (const k in cur.settings) if (cur.settings[k] !== GW_DEFAULTS.settings[k]) out.settings[k] = cur.settings[k];
@@ -4099,20 +4120,26 @@ var GW_WRANGE = (function () {
     for (const id in s.seen) if (id[0] !== '#') e.push(entry(id, s.seen[id]));
     return { dev: s.dev, e };
   }
-  // Ручные бои в Outland за сегодня: {day, b} — номера боёв по возрастанию, каждый как разница
-  // с предыдущим (так строка короче). При загрузке списки складываются, общий бой не удваивается.
+  // Ручные бои в Outland за сегодня: {персонаж: {day, b}} — b — номера боёв по возрастанию, каждый как
+  // разница с предыдущим (так строка короче). При загрузке списки складываются, общий бой не удваивается.
   const FIGHTS = 'gw_ofights';
   const gameDay = () => new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
   function packFights() {
-    const s = jget(FIGHTS, null);
-    if (!s || s.day !== gameDay() || !s.bids) return null;
-    let prev = 0;
-    const b = Object.keys(s.bids).map(Number).sort((x, y) => x - y).map((v) => { const d = v - prev; prev = v; return d; });
-    return b.length ? { day: s.day, b } : null;
+    const out = {};
+    for (let i = 0; i < localStorage.length; i++) {
+      const m = /^gw_ofights(?:_(\d+))?$/.exec(localStorage.key(i));
+      const id = m && (m[1] || GW_ME.id), s = id && jget(m[0], null);
+      if (!s || s.day !== gameDay() || !s.bids) continue;
+      let prev = 0;
+      const b = Object.keys(s.bids).map(Number).sort((x, y) => x - y).map((v) => { const d = v - prev; prev = v; return d; });
+      if (b.length) out[id] = { day: s.day, b };
+    }
+    return Object.keys(out).length ? out : null;
   }
-  function mergeFights(inc) {
-    if (inc.day !== gameDay() || !Array.isArray(inc.b)) return -1;            // вчерашние уже не нужны
-    let s = jget(FIGHTS, null);
+  function mergeFights(inc, id) {
+    if (!inc || inc.day !== gameDay() || !Array.isArray(inc.b)) return -1;    // вчерашние уже не нужны
+    const key = FIGHTS + (id ? '_' + id : '');
+    let s = jget(key, null);
     s = s && typeof s === 'object' ? s : {};
     if (s.day !== inc.day) { s.day = inc.day; s.n = 0; s.bids = {}; }
     s.bids = s.bids || {};
@@ -4122,14 +4149,14 @@ var GW_WRANGE = (function () {
       if (!(v > 0) || s.bids[v] || (s.nav && s.nav[v])) continue;
       s.bids[v] = 1; s.n = (s.n || 0) + 1; added++;
     }
-    localStorage.setItem(FIGHTS, JSON.stringify(s));
+    if (added) localStorage.setItem(key, JSON.stringify(s));
     return added;
   }
   function packAll(withStats) {
     const keys = {};
     for (const k of KEYS) { try { const v = localStorage.getItem(k); if (v != null) keys[k] = v; } catch (e) {} }
     const out = { v: 2, keys };
-    if (withStats) { const st = packStats(jget(STATS, null)); if (st) out.st = st; const f = packFights(); if (f) out.of = f; }
+    if (withStats) { const st = packStats(jget(STATS, null)); if (st) out.st = st; const f = packFights(); if (f) out.ofc = f; }
     return out;
   }
   // Объединение: записи архива — по отпечаткам (каждая один раз), AP — по устройствам
@@ -4170,8 +4197,10 @@ var GW_WRANGE = (function () {
       localStorage.setItem(STATS, JSON.stringify(r.s));
       stats = ', статистика объединена (новых записей архива: ' + r.added + ')';
     }
-    if (data.of) {
-      const k = mergeFights(data.of);
+    const fights = data.ofc || (data.of ? { [GW_ME.id || '']: data.of } : null);      // of — формат версий 4.50–4.56
+    if (fights) {
+      let k = -1;
+      for (const id in fights) { const n1 = mergeFights(fights[id], id); if (n1 >= 0) k = Math.max(k, 0) + n1; }
       stats += k < 0 ? ', ручные бои не за сегодня — пропущены' : ', ручных боёв добавлено: ' + k;
     }
     return 'Загружено настроек: ' + n + stats + '. Перезагрузи страницу.';
@@ -4210,6 +4239,214 @@ var GW_WRANGE = (function () {
     if (!data || typeof data.keys !== 'object') throw new Error('в данных нет настроек');
     return applyAll(data);
   }
+  // ---------- облако: синхронизация между своими устройствами через GitHub Gist ----------
+  // По умолчанию выключено и включается только своим ключом GitHub (единственное право — Gists).
+  // У каждого устройства в заметке свой файл gw-<персонаж>-<метка устройства>.json: пишем только его, остальные
+  // только читаем — поэтому устройства не затирают друг друга. Статистика операций и ручные бои складываются
+  // теми же функциями, что и при переносе; настройки — по каждому ключу побеждает последнее изменение;
+  // работа — у кого запись свежее. К игре ни одного запроса, только к api.github.com. В самом бою не работает.
+  // Хранится в localStorage gw_cloud; в обычный перенос настроек ключ не попадает.
+  const CLOUD = 'gw_cloud', JOB = 'gw_job', API = 'https://api.github.com';
+  const CNAME = 'GWars: набор улучшений — синхронизация';
+  const cget = () => { const c = jget(CLOUD, null); return c && c.tok ? c : null; };
+  const cput = (c) => localStorage.setItem(CLOUD, JSON.stringify(c));
+  // Пока ждали ответ, запись могла измениться в другой вкладке — меняем только свои поля
+  const cset = (tok, patch) => { const c = cget(); if (c && c.tok === tok) cput(Object.assign(c, patch)); };
+  let cspHit = false;
+  document.addEventListener('securitypolicyviolation', (e) => { if (/api\.github\.com/.test(e.blockedURI || '')) cspHit = true; });
+  async function api(tok, method, path, body) {
+    const o = { method, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', headers: { Accept: 'application/vnd.github+json' } };
+    if (tok) o.headers.Authorization = 'Bearer ' + tok;
+    if (body) { o.body = JSON.stringify(body); o.headers['Content-Type'] = 'application/json'; }
+    let r;
+    cspHit = false;
+    try { r = await fetch(API + path, o); } catch (e) {
+      await new Promise((ok) => setTimeout(ok, 50));
+      throw new Error(cspHit ? 'игра не разрешает страницам обращаться к GitHub' : 'нет связи с GitHub');
+    }
+    if (r.ok) return r.json();
+    const err = new Error(r.status === 401 ? 'ключ не подходит, истёк или отозван'
+      : r.status === 404 ? 'заметка не найдена'
+      : r.status === 429 || (r.status === 403 && r.headers.get('x-ratelimit-remaining') === '0') ? 'слишком много запросов, GitHub просит подождать'
+      : r.status === 403 ? 'у ключа нет права на Gists' : 'GitHub ответил ошибкой ' + r.status);
+    err.status = r.status;
+    throw err;
+  }
+  const myFile = (me) => 'gw-' + me + '-' + gwDevId() + '.json';
+  // Отмечаем, какие настройки изменились на этом устройстве с прошлого раза и когда
+  function touch(c) {
+    c.kh = c.kh || {}; c.kt = c.kt || {};
+    for (const k of KEYS) {
+      const v = localStorage.getItem(k), h = v == null ? '' : gwHash(v);
+      if (h !== (c.kh[k] || '')) { c.kh[k] = h; c.kt[k] = Date.now(); }
+    }
+  }
+  function packCloud(c) {
+    const keys = {};
+    for (const k of KEYS) if (c.kt[k]) keys[k] = [localStorage.getItem(k), c.kt[k]];
+    const out = { v: 1, keys };
+    const st = packStats(jget(STATS, null)); if (st) out.st = st;
+    const f = packFights(); if (f) out.ofc = f;
+    const j = jget(JOB, null); if (j) out.job = { job: j.job || {}, pay: j.pay || {} };
+    return JSON.stringify(out);
+  }
+  function mergeJob(inc) {
+    const s = jget(JOB, {}), was = JSON.stringify(s);
+    s.job = s.job || {}; s.pay = s.pay || {};
+    for (const id in inc.job || {}) if ((inc.job[id].at || 1) > (s.job[id] ? s.job[id].at || 1 : 0)) s.job[id] = inc.job[id];
+    for (const id in inc.pay || {}) if (!s.pay[id] || inc.pay[id][1] > s.pay[id][1]) s.pay[id] = inc.pay[id];
+    if (JSON.stringify(s) !== was) localStorage.setItem(JOB, JSON.stringify(s));
+  }
+  // Файл другого устройства → сюда
+  function mergeCloud(c, d) {
+    if (!d || d.v !== 1) return;
+    for (const k of KEYS) {
+      const x = (d.keys || {})[k];
+      if (!x || !(x[1] > (c.kt[k] || 0))) continue;
+      if (typeof x[0] === 'string') localStorage.setItem(k, x[0]); else localStorage.removeItem(k);
+      c.kt[k] = x[1]; c.kh[k] = typeof x[0] === 'string' ? gwHash(x[0]) : '';
+      if (k === PREFS) readCur();
+    }
+    if (d.st) {
+      // старше недели статистика не хранится — иначе удалённые дни возвращались бы из облака
+      const old = new Date(Date.now() + 3 * 3600000 - 7 * 86400000).toISOString().slice(0, 10), dev = {};
+      for (const id in d.st.dev || {}) {
+        dev[id] = { r: {}, s: {} };
+        for (const kind of ['r', 's']) for (const day in d.st.dev[id][kind] || {}) if (day >= old) dev[id][kind][day] = d.st.dev[id][kind][day];
+      }
+      const st = { e: (d.st.e || []).filter((x) => x[1] >= old), dev };
+      const loc = jget(STATS, null), was = JSON.stringify(loc), r = mergeStats(loc, st), now = JSON.stringify(r.s);
+      if (now !== was) localStorage.setItem(STATS, now);
+    }
+    for (const id in d.ofc || {}) mergeFights(d.ofc[id], id);
+    if (d.job) mergeJob(d.job);
+  }
+  async function findGist(tok) {
+    const list = await api(tok, 'GET', '/gists?per_page=100');
+    const g = list.find((x) => x.description === CNAME);
+    if (g) return g.id;
+    const made = await api(tok, 'POST', '/gists', { description: CNAME, public: false,
+      files: { 'README.txt': { content: 'Здесь скрипт «GWars: набор улучшений» хранит данные для синхронизации устройств. Можно удалить — создастся заново.' } } });
+    return made.id;
+  }
+  let syncing = false;
+  async function sync() {
+    const c0 = cget();
+    if (!c0 || syncing) return;
+    if (!GW_ME.id) throw new Error('не вижу персонажа — открой главную страницу');
+    if (c0.me !== GW_ME.id) throw new Error('облако подключено для другого персонажа');
+    const tok = c0.tok;
+    syncing = true;
+    cset(tok, { last: Date.now() });                      // заодно не даём другим вкладкам начать то же самое
+    try {
+      let id = c0.gist, g = null;
+      if (id) { try { g = await api(tok, 'GET', '/gists/' + id); } catch (e) { if (e.status !== 404) throw e; id = ''; } }
+      if (!g) { id = await findGist(tok); g = await api(tok, 'GET', '/gists/' + id); }
+      const c = cget();
+      if (!c || c.tok !== tok) return;                    // пока ждали, облако отключили
+      c.gist = id;
+      const mine = myFile(c.me), pre = 'gw-' + c.me + '-';
+      touchFirst(c);
+      let devs = 1;
+      for (const name in g.files || {}) {
+        if (!name.startsWith(pre) || name === mine) continue;
+        const f = g.files[name];
+        if (!f || f.truncated) continue;
+        let d = null;
+        try { d = JSON.parse(f.content); } catch (e) { continue; }
+        mergeCloud(c, d);
+        devs++;
+      }
+      for (const k of KEYS) if (!c.kt[k] && localStorage.getItem(k) != null) c.kt[k] = 1;
+      const text = packCloud(c), h = gwHash(text), had = g.files && g.files[mine];
+      cset(tok, { gist: id, kh: c.kh, kt: c.kt, joined: 1, devs });
+      if (!had || gwHash(had.content || '') !== h) await api(tok, 'PATCH', '/gists/' + id, { files: { [mine]: { content: text } } });
+      cset(tok, { ph: h, ok: Date.now(), err: '', wait: 0 });
+    } catch (e) {
+      // ключ не подходит — не стучимся, пока его не поменяют; остальное пробуем позже
+      cset(tok, { err: e.message, wait: Date.now() + (e.status === 401 ? 864e5 : e.status === 403 || e.status === 429 ? 15 : 3) * (e.status === 401 ? 1 : 60000) });
+      throw e;
+    } finally { syncing = false; }
+  }
+  // Новое устройство: его настройки «старше» облачных — при подключении побеждает то, что уже в облаке
+  function touchFirst(c) {
+    if (c.joined) { touch(c); return; }
+    c.kh = {}; c.kt = {};
+    for (const k of KEYS) { const v = localStorage.getItem(k); if (v != null) c.kh[k] = gwHash(v); }
+  }
+  // Раз в 3 минуты, а если здесь что-то изменилось — не чаще раза в 45 секунд. Пока открыта панель — только по кнопке
+  function autoSync() {
+    const c = cget();
+    if (!c || panel || document.hidden || syncing || c.me !== GW_ME.id || (c.wait || 0) > Date.now()) return;
+    const age = Date.now() - (c.last || 0);
+    if (age < 45000) return;
+    if (age < 180000) { if (!c.joined) return; touch(c); if (gwHash(packCloud(c)) === c.ph) return; }
+    sync().catch(() => {});
+  }
+  if (!/^\/b0\/b\.php/.test(location.pathname)) {
+    setTimeout(autoSync, 1500);
+    setInterval(autoSync, 30000);
+  }
+  // Ключ GitHub или строка «GWC1:…» с уже подключённого устройства
+  function readKey(text) {
+    text = String(text || '').trim();
+    const m = /GWC1:([A-Za-z0-9+/=]+)/.exec(text.replace(/\s+/g, ''));
+    if (m) { const p = atob(m[1]).split('|'); return { tok: p[0], gist: p[1] || '' }; }
+    if (/^(github_pat_|ghp_)\w+$/.test(text)) return { tok: text, gist: '' };
+    throw new Error('это не похоже на ключ GitHub (он начинается с github_pat_) и не на строку GWC1');
+  }
+  const cloudCode = (c) => 'GWC1:' + btoa(c.tok + '|' + (c.gist || ''));
+  const KEY_URL = 'https://github.com/settings/personal-access-tokens/new?name=GWars+cloud&description=' +
+    encodeURIComponent('Синхронизация скрипта GWars') + '&gists=write';
+  // Раздел виден автору, а остальным — если облако уже подключено или панель открыта по адресу me.php#gw-cloud
+  const showCloud = () => GW_ME.id === 2263840 || !!cget() || location.hash === '#gw-cloud';
+  function cloudBox() {
+    const box = E('div'), out = E('div', { className: 'msg' });
+    const say = (t) => { out.textContent = t; };
+    const busy = async (e, wait, fn) => {
+      const b = e.target;
+      b.disabled = true; say(wait);
+      try { say(await fn()); } catch (x) { say('Не получилось: ' + x.message + '.'); }
+      b.disabled = false;
+    };
+    const ago = (t) => { const n = Math.round((Date.now() - t) / 60000); return n < 1 ? 'только что' : n < 60 ? n + ' мин назад' : Math.floor(n / 60) + ' ч назад'; };
+    function draw() {
+      const c = cget();
+      if (!c) {
+        const inp = E('input', { type: 'password', className: 'l', style: 'width:100%;box-sizing:border-box', autocomplete: 'off', placeholder: 'Ключ GitHub или строка GWC1 с другого устройства' });
+        box.replaceChildren(
+          E('div', { className: 'm' }, 'Сам держит одинаковыми статистику операций, ручные бои, работу, настройки и избранное на твоих устройствах. ' +
+            'Данные лежат в закрытой заметке (Gist) в твоём аккаунте GitHub. Нужен ключ с одним правом: Gists. Без ключа облако выключено.'),
+          E('div', { className: 'r' }, E('button', { onclick: (e) => busy(e, 'Проверяю…', async () => { await api('', 'GET', '/'); return 'Связь с GitHub есть, облако будет работать.'; }) }, 'Проверить связь'),
+            E('a', { href: KEY_URL, target: '_blank', rel: 'noopener noreferrer' }, 'Создать ключ на GitHub')),
+          inp,
+          E('div', { className: 'r' }, E('button', { onclick: (e) => busy(e, 'Подключаю…', async () => {
+            const k = readKey(inp.value);
+            if (!GW_ME.id) throw new Error('не вижу персонажа — открой главную страницу');
+            cput({ tok: k.tok, gist: k.gist, me: GW_ME.id });
+            try { await sync(); } catch (x) { localStorage.removeItem(CLOUD); throw x; }
+            dirty = true; if (note) note.style.display = '';
+            draw();
+            return 'Облако подключено.';
+          }) }, 'Подключить')));
+        return;
+      }
+      box.replaceChildren(
+        E('div', { className: 'm' }, 'Подключено' + (GW_ME.nick && c.me === GW_ME.id ? ' для ' + GW_ME.nick : '') + '. Устройств: ' + (c.devs || 1) + '. ' +
+          (c.err ? 'Последняя попытка не удалась: ' + c.err + '. ' : '') + (c.ok ? 'Синхронизировано ' + ago(c.ok) + '.' : '')),
+        E('div', { className: 'r' },
+          E('button', { onclick: (e) => busy(e, 'Синхронизирую…', async () => { try { await sync(); } finally { draw(); } return 'Готово.'; }) }, 'Синхронизировать сейчас'),
+          E('button', { onclick: (e) => busy(e, '', async () => {
+            const code = cloudCode(cget()), hint = ' Вставь её в это же место на другом своём устройстве. Внутри ключ — другим её не отправляй.';
+            try { await navigator.clipboard.writeText(code); return 'Строка скопирована.' + hint; }
+            catch (x) { box.append(E('textarea', { value: code, readOnly: true })); return 'Скопируй строку из поля.' + hint; }
+          }) }, 'Подключить другое устройство'),
+          E('button', { onclick: () => { localStorage.removeItem(CLOUD); draw(); say('Отключено на этом устройстве. Данные здесь остались; ключ можно удалить на GitHub.'); } }, 'Отключить')));
+    }
+    draw();
+    return [box, out];
+  }
+
   // ---------- файл ----------
   function saveFile(obj) {
     const d = new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
@@ -4243,18 +4480,17 @@ var GW_WRANGE = (function () {
     '#gws .g{margin:8px 0 2px;font-weight:bold;opacity:.75}' +
     '#gws label.c{display:flex;align-items:flex-start;gap:6px;padding:3px 0;cursor:pointer}' +
     '#gws label.c input{margin:1px 0 0}' +
-    '#gws .r{display:flex;align-items:center;gap:6px;padding:3px 0;flex-wrap:wrap}' +
+    '#gws .r{display:flex;align-items:center;gap:6px;padding:3px 0;flex-wrap:wrap;color:inherit;font:inherit}' +   // у игры есть свой красный .r
     '#gws .r>span:first-child{flex:1;min-width:150px}' +
     '#gws input[type=number]{width:70px} #gws input.l{width:150px}' +
     '#gws textarea{width:100%;box-sizing:border-box;height:54px;font:10px monospace}' +
     '#gws .note{background:#fff3c4;border:1px solid #e0c060;border-radius:4px;padding:5px 7px;margin:8px 0}' +
     '#gws .msg{font-size:11px;margin-top:4px}#gws button{font-size:12px}#gws .m{opacity:.7;font-size:11px}';
-  let panel = null, bg = null, note = null, cssEl = null;
 
   function close() {
     if (!panel) return;
     panel.remove(); bg.remove(); panel = bg = note = null;
-    if (location.hash === '#gw-settings') try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+    if (/^#gw-(settings|cloud)$/.test(location.hash)) try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
   }
   function open() {
     if (panel) return;
@@ -4281,6 +4517,7 @@ var GW_WRANGE = (function () {
         fileInp.value = '';
       } });
     let resetArmed = 0;
+    fields = [];
 
     panel = E('div', { id: 'gws' },
       E('div', { className: 'h' }, 'Настройки скрипта' + ver, E('span', { className: 'x', title: 'Закрыть', onclick: close }, '✕')),
@@ -4288,9 +4525,12 @@ var GW_WRANGE = (function () {
       E('div', { className: 's' }, 'Части скрипта'),
       GROUPS.map(([title, list]) => [
         E('div', { className: 'g' }, title),
-        list.map(([k, text]) => E('label', { className: 'c' },
-          E('input', { type: 'checkbox', checked: !!cur.settings[k],
-            onchange: (e) => { cur.settings[k] = e.target.checked; savePrefs(); } }), E('span', null, text))),
+        list.map(([k, text]) => {
+          const inp = E('input', { type: 'checkbox', checked: !!cur.settings[k],
+            onchange: (e) => { cur.settings[k] = e.target.checked; savePrefs(); } });
+          fields.push(() => { inp.checked = !!cur.settings[k]; });
+          return E('label', { className: 'c' }, inp, E('span', null, text));
+        }),
       ]),
       E('div', { className: 's' }, 'Параметры'),
       PARAMS.map(([k, text, type]) => {
@@ -4308,8 +4548,11 @@ var GW_WRANGE = (function () {
           inp = E('input', { type: 'number', value: cur.config[k],
             onchange: (e) => { const v = parseFloat(e.target.value); if (!isNaN(v)) { cur.config[k] = v; savePrefs(); } } });
         }
+        fields.push(() => { inp.value = type === 'list' ? (cur.config[k] || []).join(', ') : cur.config[k]; });
         return E('div', { className: 'r' }, E('span', null, text), inp);
       }),
+
+      showCloud() && [E('div', { className: 's' }, 'Облако'), cloudBox()],
 
       E('div', { className: 's' }, 'Перенос на другое устройство'),
       E('div', { className: 'm' }, 'Файлом: сохрани его здесь, перешли себе (например, в Telegram как файл) и открой ' +
@@ -4443,5 +4686,5 @@ var GW_WRANGE = (function () {
       setTimeout(tick, 50);
     }, true);
   }
-  if (location.hash === '#gw-settings') open();
+  if (/^#gw-(settings|cloud)$/.test(location.hash)) open();
 })();
