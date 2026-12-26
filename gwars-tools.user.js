@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      4.45
+// @version      4.47
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -34,6 +34,7 @@ var GW_SETTINGS = {
   chatScroll:   true,  // 10. чат: кнопка вкл/выкл автопрокрутки вниз
   moneyHint:    true,  // 11. поля сумм денег: подсказка с разделителями тысяч («1 250 000»)
   extLinks:     true,  // 12. ссылки: статистика лотереи (gwmod.ru), графики профессий и синд. опыта
+  outlandJob: true, // 24. Работа: строка в Outland (зарплата, конец работы) и список работников на мобильной
   basePutReverse: true, // 23. База синдиката: список «Вы можете положить» в обратном порядке
   baseStoreTop: true, // 22. База синдиката: «Положить / Вернуть» сразу под заголовком «Склад базы»
   dcCoord: false, // 21. Динамический центр для координатора: куда встанут наши с дальностями из настроек
@@ -3561,6 +3562,216 @@ var GW_WRANGE = (function () {
 })();
 
 // ======================================================================
+// 24. Outland: где работаешь, когда зарплата и во сколько конец работы
+// ======================================================================
+// С Outland работу не посмотреть, поэтому запоминаем её, когда ты сам открываешь:
+//  • главную — объект и «осталось N минут» (мобильная: «Работа: …», ПК: «Вы работаете на объекте …»);
+//  • страницу объекта — «выдача (з/п): 11:42» и есть ли ты в списке работников.
+// Зарплата и бонусы за час работы приходят раз в час в одну и ту же минуту — храним минуту по объектам.
+// Если после устройства главную не открывали, конец считаем от нажатия «Работать N часов» и пишем с «≈».
+// Время — игровое (UTC+3), как в шапке Outland. Хранится в localStorage gw_job, у каждого персонажа своё.
+(function () {
+  'use strict';
+  if (!GW_SETTINGS.outlandJob) return;
+  const path = location.pathname;
+  const isMe = path === '/me.php' && !/[?&]nid=/.test(location.search);   // с nid — страница NPC
+  const isObj = path === '/object.php', isWalk = /^\/walk(\.\w+)?\.php$/.test(path);
+  if (!isMe && !isObj && !isWalk) return;
+  const KEY = 'gw_job', MIN = 60000, me = GW_ME.id;
+  if (!me) return;
+
+  function load() {
+    let s = null;
+    try { s = JSON.parse(localStorage.getItem(KEY)); } catch (e) {}
+    s = s && typeof s === 'object' ? s : {};
+    s.job = s.job || {};     // персонаж → {id, name, end, approx} или {none: 1}
+    s.pay = s.pay || {};     // объект → [минута выдачи, когда видели]
+    return s;
+  }
+  function save(s) {
+    const ids = Object.keys(s.pay);
+    if (ids.length > 100) ids.sort((a, b) => s.pay[a][1] - s.pay[b][1]).slice(0, ids.length - 100).forEach((k) => delete s.pay[k]);
+    try { localStorage.setItem(KEY, JSON.stringify(s)); } catch (e) {}
+  }
+  const objId = (href) => +((/object\.php\?id=(\d+)/.exec(href || '') || [])[1] || 0);
+
+  // Мобильная страница объекта: игра кладёт список работников в скрипт, но на экран не выводит.
+  // Добавляем под «Премия … выдача» кнопку «Работники: 4» — список раскрывается тут же.
+  function workers(scr) {
+    if (document.getElementById('workers') || document.getElementById('gwworkers')) return;   // на ПК список есть
+    const m = /innerHTML\s*=\s*'((?:\\[\s\S]|[^'\\])*)'/.exec(scr);
+    const td = [...document.querySelectorAll('td')].find((t) => !t.querySelector('td') && /Премия:[\s\S]*выдача:/.test(t.textContent));
+    if (!m || !td) return;
+    const doc = new DOMParser().parseFromString(m[1].replace(/\\(.)/g, '$1'), 'text/html');       // только разбираем, не вставляем
+    const box = document.createElement('div'), list = document.createElement('div');
+    let n = 0, synd = null;
+    for (const a of doc.querySelectorAll('a[href]')) {
+      const href = a.getAttribute('href').replace(/\s+/g, '');
+      const img = a.querySelector('img');
+      if (/^\/syndicate\.php\?id=\d+$/.test(href)) { synd = { href, src: img ? img.src.replace(/\s+/g, '') : '' }; continue; }
+      const id = (/^\/info\.php\?id=(\d+)$/.exec(href) || [])[1];
+      if (!id) continue;
+      const row = document.createElement('div');
+      row.style.padding = '3px 0';
+      if (synd) {
+        const sa = document.createElement('a');
+        sa.href = synd.href;
+        if (/^https:\/\/images\.gwars\.io\//.test(synd.src)) {
+          const i = document.createElement('img');
+          i.src = synd.src; i.width = 20; i.height = 14; i.style.cssText = 'border:0;vertical-align:-2px';
+          sa.append(i);
+        } else sa.textContent = '#' + synd.href.replace(/\D/g, '');
+        row.append(sa, ' ');
+      }
+      const u = document.createElement('a'), b = document.createElement('b');
+      u.href = href;
+      b.textContent = a.textContent.trim();
+      if (+id === me) b.style.color = '#009900';                                             // себя — зелёным, как на ПК
+      u.append(b);
+      row.append(u);
+      list.append(row);
+      n++; synd = null;
+    }
+    if (!n) return;
+    const btn = document.createElement('a');
+    btn.href = '#';
+    btn.className = 'greenbutton';
+    btn.style.cssText = 'display:inline-block;padding:4px 9px;margin-top:4px';
+    const label = () => { btn.textContent = 'Работники: ' + n + (list.hidden ? ' ▾' : ' ▴'); };
+    list.hidden = true;
+    list.style.marginTop = '4px';
+    label();
+    btn.addEventListener('click', (e) => { e.preventDefault(); list.hidden = !list.hidden; label(); });
+    box.id = 'gwworkers';
+    box.append(btn, list);
+    td.append(box);
+  }
+
+  // ---------- главная ----------
+  if (isMe) {
+    const s = load();
+    for (const a of document.querySelectorAll('a[href*="object.php?id="]')) {
+      const t = a.parentNode.textContent.replace(/\s+/g, ' ');
+      if (!/Работа:|Вы работаете на/.test(t)) continue;
+      const m = /осталось\s+(\d+)\s*мин/.exec(t);
+      if (!m) continue;
+      const id = objId(a.getAttribute('href')), old = s.job[me];
+      let end = Date.now() + m[1] * MIN;
+      // минуты в игре целые: при повторных заходах не даём времени прыгать на минуту туда-сюда
+      if (old && old.id === id && !old.approx && old.end && Math.abs(old.end - end) <= 1.5 * MIN) end = old.end;
+      s.job[me] = { id, name: a.textContent.trim(), end };
+      save(s);
+      return;
+    }
+    // Строки нет — работы нет. На ПК уведомление можно скрыть крестиком, поэтому там не верим
+    if (document.getElementById('pdanavybar') && document.getElementById('menav')) { s.job[me] = { none: 1 }; save(s); }
+    return;
+  }
+
+  // ---------- страница объекта ----------
+  if (isObj) {
+    const id = +((/[?&]id=(\d+)/.exec(location.search) || [])[1] || 0);
+    if (!id) return;
+    const s = load();
+    const m = /выдача(?:\s+з\/п)?:\s*\d{1,2}:(\d\d)/.exec(document.body.textContent);
+    if (m) s.pay[id] = [+m[1], Date.now()];
+    // полный список работников лежит в скрипте страницы (кнопка «показать всех»)
+    const scr = [...document.querySelectorAll('script')].map((x) => x.textContent).find((t) => /function show_workers_list/.test(t));
+    if (scr) {
+      const here = new RegExp('info\\.php\\?\\s*id=' + me + '(?!\\d)').test(scr);
+      const j = s.job[me], active = j && j.id === id && (!j.end || j.end > Date.now());
+      if (here && !active) {
+        const name = document.title.replace(/\s+в\s+\[.*$/, '').trim();     // «Шахта в [G] Klamath :: GWars.io»
+        const t = s.tryAt;   // последнее нажатие «Работать N часов» на этом объекте
+        const ok = t && t.me === me && t.id === id && Date.now() - t.at < 10 * MIN;
+        s.job[me] = { id, name, end: ok ? t.at + t.h * 60 * MIN : 0, approx: 1 };
+      } else if (!here && active) s.job[me] = { none: 1 };
+    }
+    save(s);
+    if (scr) workers(scr);
+    // Нажатие только запоминаем, саму кнопку не трогаем
+    document.addEventListener('click', (e) => {
+      const b = e.target && e.target.closest && e.target.closest('input[type=button], input[type=submit], button, a');
+      const h = b && /^\s*Работать\s+(\d+)\s+час/.exec(b.value || b.textContent || '');
+      if (!h) return;
+      const q = load();
+      q.tryAt = { me, id, h: +h[1], at: Date.now() };
+      save(q);
+    }, true);
+    return;
+  }
+
+  // ---------- Outland ----------
+  const hm = (t) => new Date(t + 3 * 60 * MIN).toISOString().slice(11, 16);           // игровое время
+  const left = (t) => { const n = Math.max(0, Math.ceil((t - Date.now()) / MIN)); return Math.floor(n / 60) + ':' + String(n % 60).padStart(2, '0'); };
+  const el = (tag, css, text, title) => {
+    const x = document.createElement(tag);
+    if (css) x.style.cssText = css;
+    if (text) x.textContent = text;
+    if (title) x.title = title;
+    return x;
+  };
+  const link = (href, text, title) => {
+    const a = el('a', 'font-weight:bold;display:inline-block;max-width:13em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom', text, title || text);
+    a.href = href;
+    return a;
+  };
+  function fill(box) {
+    const s = load(), j = s.job[me], now = Date.now();
+    const ended = j && j.end && j.end <= now;
+    let bg = '#e3f4e3', bd = '#9ccc9c';
+    const out = ['💼 '];
+    if (!j) out.push('Работа: ', link('/me.php', 'открой главную'), ' — запомню');
+    else if (j.none || (ended && now - j.end > 24 * 60 * MIN)) { out.push('Не работаешь'); bg = '#f3f3f3'; bd = '#cccccc'; }
+    else if (ended) {
+      out.push(el('b', 'color:#cc0000', 'Работа закончилась в ' + hm(j.end)), ' · ', link('/object.php?id=' + j.id, j.name));
+      bg = '#fdeaea'; bd = '#e0a0a0';
+    } else {
+      out.push(link('/object.php?id=' + j.id, j.name));
+      const p = s.pay[j.id];
+      if (p) {
+        const hour = 60 * MIN;
+        let next = Math.floor(now / hour) * hour + p[0] * MIN;
+        if (next <= now) next += hour;
+        if (j.end && next > j.end) out.push(' · ', el('span', 'color:#777777', 'з/п больше не будет', 'До конца работы выдачи уже не будет'));
+        else out.push(' · з/п ', el('b', 'color:#1f7a1f', hm(next), 'Зарплата и бонусы за час работы'), ' (' + left(next) + ')');
+      } else out.push(' · з/п ', el('span', 'color:#777777', '?', 'Время выдачи запомню, когда откроешь страницу объекта'));
+      if (j.end) {
+        const soon = j.end - now < 15 * MIN;
+        out.push(' · до ', el('b', soon ? 'color:#cc0000' : '', (j.approx ? '≈' : '') + hm(j.end),
+          j.approx ? 'Посчитано от нажатия «Работать». Точное время — после захода на главную' : 'Конец работы, игровое время'), ' (' + left(j.end) + ')');
+      } else out.push(' · конец: ', link('/me.php', 'открой главную'));
+    }
+    const css = 'display:inline-block;margin:2px 0 3px;padding:2px 7px;border-radius:4px;color:#222222;background:' + bg + ';border:1px solid ' + bd;
+    const tmp = document.createElement('span');
+    tmp.append(...out);
+    if (box.innerHTML === tmp.innerHTML && box.dataset.c === bg) return;               // без изменений — страницу не трогаем
+    box.dataset.c = bg;
+    box.style.cssText = css;
+    box.replaceChildren(...tmp.childNodes);
+  }
+  function run() {
+    let box = document.getElementById('gwjob');
+    if (!box) {
+      let at = document.getElementById('gwofights');                                   // над счётчиком ручных боёв
+      if (!at) {
+        const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        while (w.nextNode()) if (/Предметов с собой/.test(w.currentNode.nodeValue)) { at = w.currentNode; break; }
+      }
+      if (!at) return;
+      box = document.createElement('span');
+      box.id = 'gwjob';
+      at.parentNode.insertBefore(box, at);
+      box.after(document.createElement('br'));
+    }
+    fill(box);
+  }
+  run();
+  gwOnDom(run, 0);                // после шага страница рисуется заново
+  setInterval(run, 20000);
+})();
+
+// ======================================================================
 // 23. База синдиката: список «Вы можете положить» в обратном порядке
 // ======================================================================
 // Переставляем пункты выпадающего списка задом наперёд (последний — первым). Форму не отправляем.
@@ -3627,6 +3838,7 @@ var GW_WRANGE = (function () {
       ['npcGear', 'Свой NPC: шестерёнка со ссылкой на его настройки'],
       ['navCharge', 'Навигатор: время до полной зарядки (главная и Outland)'],
       ['outlandSpace', 'Outland: пробел на итоге боя — вернуться на карту (ПК)'],
+      ['outlandJob', 'Работа: строка в Outland (зарплата, конец) и список работников на мобильной'],
       ['outlandFights', 'Outland: счётчик боёв без навигатора за сутки (красный с 1000)'],
       ['chatScroll', 'Чат: кнопка вкл/выкл автопрокрутки'],
       ['extLinks', 'Ссылки: статистика лотереи, графики профессий и синд. опыта'],
