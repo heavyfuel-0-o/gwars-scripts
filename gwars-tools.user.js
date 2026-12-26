@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      4.52
+// @version      4.53
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -34,6 +34,7 @@ var GW_SETTINGS = {
   chatScroll:   true,  // 10. чат: кнопка вкл/выкл автопрокрутки вниз
   moneyHint:    true,  // 11. поля сумм денег: подсказка с разделителями тысяч («1 250 000»)
   extLinks:     true,  // 12. ссылки: статистика лотереи (gwmod.ru), графики профессий и синд. опыта
+  shopFav: true, // 25. Магазин (гос. и EUN): избранные предметы ★ — наверху отдела
   outlandJob: true, // 24. Работа: строка в Outland (зарплата, конец работы) и список работников на мобильной
   basePutReverse: true, // 23. База синдиката: список «Вы можете положить» в обратном порядке
   baseStoreTop: true, // 22. База синдиката: «Положить / Вернуть» сразу под заголовком «Склад базы»
@@ -3836,6 +3837,106 @@ var GW_WRANGE = (function () {
 })();
 
 // ======================================================================
+// 25. Магазин: избранные предметы — наверху отдела
+// ======================================================================
+// Гос. магазин (shop.php) и магазин за EUN (shopc.php): у названия предмета звёздочка ☆ / ★.
+// Избранные карточки стоят первыми, между собой — в том же порядке, что и в магазине, поэтому
+// неважно, как отдел отсортирован. Снял звёздочку — карточка возвращается на своё место.
+// Карточку переставляем целиком, вместе с формой «Купить»; сами ничего не нажимаем и не отправляем.
+// Хранится в localStorage gw_shop_fav — список кодов предметов.
+(function () {
+  'use strict';
+  if (!GW_SETTINGS.shopFav || !/^\/shopc?\.php$/.test(location.pathname)) return;
+  const KEY = 'gw_shop_fav';
+  const load = () => { try { const a = JSON.parse(localStorage.getItem(KEY)); return Array.isArray(a) ? a : []; } catch (e) { return []; } };
+
+  // Заголовок карточки — ссылка с itemtype, а в следующей строке той же таблицы — «Стоимость:»
+  const heads = [...document.querySelectorAll('a[itemtype][href*="item_id="]')].filter((a) => {
+    const tr = a.closest('tr'), next = tr && tr.nextElementSibling;
+    return next && /Стоимость:/.test(next.textContent);
+  });
+  if (heads.length < 2) return;
+  const code = (a) => (/item_id=([^#]+)/.exec(a.getAttribute('href')) || [])[1];
+
+  // ПК: карточка — отдельная таблица. Мобильная: все в одной таблице, карточка — строки до следующего заголовка
+  const shared = heads[0].closest('table') === heads[1].closest('table');
+  const starts = heads.map((a) => a.closest(shared ? 'tr' : 'table'));
+  const parent = starts[0].parentNode;
+  if (starts.some((x) => x.parentNode !== parent)) return;       // незнакомая разметка — не трогаем
+  const isStart = new Set(starts);
+  const cards = heads.map((a, i) => {
+    const nodes = [starts[i]];
+    if (shared) for (let n = starts[i].nextSibling; n && !isStart.has(n); n = n.nextSibling) nodes.push(n);
+    return { id: code(a), head: a, nodes };
+  });
+
+  // На мобильной форма «Купить» начинается в одной ячейке, а кончается в другой: поля связаны с ней только
+  // порядком в исходном коде, и при перестановке связь рвётся. Закрепляем её явно — атрибутом form.
+  let bound = false;
+  function bindForms() {
+    if (bound) return;
+    bound = true;
+    let n = 0;
+    for (const f of document.forms) {
+      const out = [...f.elements].filter((el) => !f.contains(el));
+      if (!out.length) continue;
+      if (!f.getAttribute('id')) f.setAttribute('id', 'gwshopf' + (++n));
+      out.forEach((el) => el.setAttribute('form', f.getAttribute('id')));
+    }
+  }
+  function arrange() {
+    const fav = new Set(load());
+    const want = cards.filter((c) => fav.has(c.id)).concat(cards.filter((c) => !fav.has(c.id)));
+    const now = cards.slice().sort((a, b) => (a.nodes[0].compareDocumentPosition(b.nodes[0]) & 4 ? -1 : 1));
+    if (want.every((c, i) => c === now[i])) return false;
+    bindForms();
+    const mark = document.createComment('');
+    parent.insertBefore(mark, now[0].nodes[0]);
+    const all = document.createDocumentFragment();
+    // сначала собираем новый порядок, потом вставляем одним куском — страница перерисуется один раз
+    for (const c of want) all.append(...c.nodes);
+    mark.replaceWith(all);
+    return true;
+  }
+  function paint(c) {
+    const on = load().includes(c.id);
+    c.star.textContent = on ? '★' : '☆';
+    c.star.style.color = on ? '#e09000' : '#7a9a7a';
+    c.star.title = on ? 'Убрать из избранного' : 'В избранное: карточка будет наверху отдела';
+    c.star.setAttribute('aria-pressed', String(on));
+  }
+  for (const c of cards) {
+    const b = document.createElement('span');
+    b.setAttribute('role', 'button');
+    b.tabIndex = 0;
+    b.className = 'gw-shop-star';
+    b.style.cssText = 'display:inline-block;cursor:pointer;font:20px/22px arial,sans-serif;padding:3px 9px 3px 3px;margin:-3px 0;vertical-align:middle;user-select:none;-webkit-user-select:none';
+    c.star = b;
+    paint(c);
+    const toggle = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const list = load(), i = list.indexOf(c.id);
+      if (i < 0) list.push(c.id); else list.splice(i, 1);
+      try { localStorage.setItem(KEY, JSON.stringify(list)); } catch (x) {}
+      // карточка уезжает — следующую оставляем на том же месте экрана, чтобы список не прыгал
+      const now = cards.slice().sort((x, y) => (x.nodes[0].compareDocumentPosition(y.nodes[0]) & 4 ? -1 : 1));
+      const near = now[now.indexOf(c) + 1] || now[now.indexOf(c) - 1];
+      const top = near.head.getBoundingClientRect().top;
+      cards.forEach(paint);
+      if (arrange()) window.scrollBy(0, near.head.getBoundingClientRect().top - top);
+    };
+    b.addEventListener('click', toggle);
+    b.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') toggle(e); });
+    c.head.before(b);
+  }
+  if (arrange() && location.hash.length > 1) {                   // пришли по ссылке на конкретный предмет
+    const a = document.getElementsByName(decodeURIComponent(location.hash.slice(1)))[0];
+    if (a) a.scrollIntoView();
+  }
+})();
+
+// ======================================================================
 // 15. Панель настроек скрипта (не отключается)
 // ======================================================================
 // Ссылка «Настройки скрипта» — сразу под «Личные настройки»: в меню главной страницы,
@@ -3849,7 +3950,7 @@ var GW_WRANGE = (function () {
   const STATS = 'gw_ops_stats_v1';
   // Что переносится вместе с настройками (данные отдельных боёв и метки устройства — нет)
   const KEYS = ['gw_prefs', 'gw_outland', 'gw_ops_fams', 'gw_ops_avg', 'gw_ops_arch_open', 'gw_items_island',
-    'gw_realty_show_all', 'gw_realty_island', 'gw_realty_stars_all', 'gw_chat_noscroll', 'gw_item_codes'];
+    'gw_realty_show_all', 'gw_realty_island', 'gw_realty_stars_all', 'gw_chat_noscroll', 'gw_item_codes', 'gw_shop_fav'];
 
   const GROUPS = [
     ['Бой', [
@@ -3874,6 +3975,7 @@ var GW_WRANGE = (function () {
     ['Экономика', [
       ['resSort', 'Ресурсы: свой сектор и соседние — наверх'],
       ['itemsIsland', 'Предметы: фильтр по острову'],
+      ['shopFav', 'Магазин: звёздочка у предмета — избранные наверху отдела'],
       ['moneyHint', 'Поля сумм: подсказка «1 250 000»'],
     ]],
     ['Прочее', [
