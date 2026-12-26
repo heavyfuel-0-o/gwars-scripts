@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      4.48
+// @version      4.49
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -3568,7 +3568,8 @@ var GW_WRANGE = (function () {
 //  • главную — объект и «осталось N минут» (мобильная: «Работа: …», ПК: «Вы работаете на объекте …»),
 //    а после последней зарплаты — «Вы работали в 11:43 … сможете устроиться через N минут»
 //    (мобильная: «В 11:43 персонаж закончил работу …, можно начать работу через N мин.»);
-//  • страницу объекта — «выдача (з/п): 11:42» и есть ли ты в списке работников.
+//  • страницу объекта — «выдача (з/п): 11:42» и есть ли ты в списке работников; то же читаем
+//    из всплывающего окна игры (#pipbar), на какой бы странице его ни открыли.
 // Зарплата и бонусы за час работы приходят раз в час в одну и ту же минуту — храним минуту по объектам.
 // Если после устройства главную не открывали, конец считаем от нажатия «Работать N часов» и пишем с «≈».
 // Время — игровое (UTC+3), как в шапке Outland. Хранится в localStorage gw_job, у каждого персонажа своё.
@@ -3578,7 +3579,8 @@ var GW_WRANGE = (function () {
   const path = location.pathname;
   const isMe = path === '/me.php' && !/[?&]nid=/.test(location.search);   // с nid — страница NPC
   const isObj = path === '/object.php', isWalk = /^\/walk(\.\w+)?\.php$/.test(path);
-  if (!isMe && !isObj && !isWalk) return;
+  const pip = document.getElementById('pipbar');                          // всплывающее окно игры
+  if (!isMe && !isObj && !isWalk && !pip) return;
   const KEY = 'gw_job', MIN = 60000, me = GW_ME.id;
   if (!me) return;
 
@@ -3654,6 +3656,67 @@ var GW_WRANGE = (function () {
     td.append(box);
   }
 
+  // ---------- объект: своя страница или всплывающее окно ----------
+  // root — где искать (вся страница или окно). Возвращает скрипт со списком работников, если он есть.
+  function readObj(root, id, name) {
+    const s = load(), before = JSON.stringify(s);
+    const m = /выдача(?:\s+з\/п)?:\s*\d{1,2}:(\d\d)/.exec(root.textContent);
+    if (m && !(s.pay[id] && s.pay[id][0] === +m[1])) s.pay[id] = [+m[1], Date.now()];
+    // полный список работников лежит в скрипте (кнопка «показать всех»), на ПК себя видно и в самом списке
+    const scr = [...root.querySelectorAll('script')].map((x) => x.textContent).find((t) => /function show_workers_list/.test(t));
+    const box = root.querySelector('#workers');
+    if (scr || box) {
+      const self = new RegExp('info\\.php\\?\\s*id=' + me + '(?!\\d)');
+      const here = self.test(scr || '') || !!box && [...box.querySelectorAll('a[href]')].some((a) => self.test(a.getAttribute('href')));
+      const j = s.job[me], active = j && j.id === id && (!j.end || j.end > Date.now());
+      // последняя зарплата уже была: в списке нас может не быть, но срок до новой работы ещё идёт
+      const over = active && (j.done || (j.end && m && nextPay(+m[1]) > j.end));
+      const t = s.tryAt;   // последнее нажатие «Работать N часов» на этом объекте
+      const ok = t && t.me === me && t.id === id && Date.now() - t.at < 10 * MIN;
+      // срок известен с точностью до минуты: устроиться снова игра может дать чуть раньше нашего расчёта
+      const again = over && ok && j.end && t.at > j.end - 2 * MIN;
+      if (here && (!active || again)) {
+        s.job[me] = { id, name, end: ok ? t.at + t.h * 60 * MIN : 0, approx: 1 };
+      } else if (!here && active && !over) s.job[me] = { none: 1 };
+    }
+    if (JSON.stringify(s) !== before) save(s);
+    return scr;
+  }
+  // номер объекта во всплывающем окне: из формы работы или ссылки на атаку здания
+  function pipObj() {
+    const f = pip.querySelector('#objectworkform input[name=id]');
+    if (f && +f.value) return +f.value;
+    const a = pip.querySelector('a[href*="object.php?id="][href*="attack=1"], a[href*="objectworkers.php?id="]');
+    return a ? +((/[?&]id=(\d+)/.exec(a.getAttribute('href')) || [])[1] || 0) : 0;
+  }
+  const pageObj = isObj ? +((/[?&]id=(\d+)/.exec(location.search) || [])[1] || 0) : 0;
+  if (pageObj) {
+    const scr = readObj(document.body, pageObj, document.title.replace(/\s+в\s+\[.*$/, '').trim());   // «Шахта в [G] Klamath :: GWars.io»
+    if (scr) workers(scr);
+  }
+  if (pip) {
+    let timer = 0;
+    new MutationObserver(() => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const id = pipObj(), h = pip.querySelector('.redheader');      // заголовок «Шахта (1), …»
+        if (id && h) readObj(pip, id, h.textContent.trim());
+      }, 100);
+    }).observe(pip, { childList: true, subtree: true });
+  }
+  if (pageObj || pip) {
+    // Нажатие только запоминаем, саму кнопку не трогаем
+    document.addEventListener('click', (e) => {
+      const b = e.target && e.target.closest && e.target.closest('input[type=button], input[type=submit], button, a');
+      const h = b && /^\s*Работать\s+(\d+)\s+час/.exec(b.value || b.textContent || '');
+      const id = h && (pip && pip.contains(b) ? pipObj() : pageObj);
+      if (!id) return;
+      const q = load();
+      q.tryAt = { me, id, h: +h[1], at: Date.now() };
+      save(q);
+    }, true);
+  }
+
   // ---------- главная ----------
   if (isMe) {
     const s = load();
@@ -3671,7 +3734,11 @@ var GW_WRANGE = (function () {
       if (old && old.id === id && !old.approx && old.end &&
           (Math.abs(old.end - end) <= 1.5 * MIN || (done && !+m[1] && old.end < end))) end = old.end;
       s.job[me] = { id, name: a.textContent.trim(), end };
-      if (done) s.job[me].done = 1;
+      if (done) {
+        s.job[me].done = 1;
+        const w = /(?:работали в|^\s*В)\s+\d{1,2}:(\d\d)/.exec(t);                          // минута выдачи понемногу сдвигается
+        if (w) s.pay[id] = [+w[1], Date.now()];
+      }
       save(s);
       return;
     }
@@ -3680,40 +3747,7 @@ var GW_WRANGE = (function () {
     return;
   }
 
-  // ---------- страница объекта ----------
-  if (isObj) {
-    const id = +((/[?&]id=(\d+)/.exec(location.search) || [])[1] || 0);
-    if (!id) return;
-    const s = load();
-    const m = /выдача(?:\s+з\/п)?:\s*\d{1,2}:(\d\d)/.exec(document.body.textContent);
-    if (m) s.pay[id] = [+m[1], Date.now()];
-    // полный список работников лежит в скрипте страницы (кнопка «показать всех»)
-    const scr = [...document.querySelectorAll('script')].map((x) => x.textContent).find((t) => /function show_workers_list/.test(t));
-    if (scr) {
-      const here = new RegExp('info\\.php\\?\\s*id=' + me + '(?!\\d)').test(scr);
-      const j = s.job[me], active = j && j.id === id && (!j.end || j.end > Date.now());
-      // последняя зарплата уже была: в списке нас может не быть, но срок до новой работы ещё идёт
-      const over = active && (j.done || (j.end && m && nextPay(+m[1]) > j.end));
-      if (here && !active) {
-        const name = document.title.replace(/\s+в\s+\[.*$/, '').trim();     // «Шахта в [G] Klamath :: GWars.io»
-        const t = s.tryAt;   // последнее нажатие «Работать N часов» на этом объекте
-        const ok = t && t.me === me && t.id === id && Date.now() - t.at < 10 * MIN;
-        s.job[me] = { id, name, end: ok ? t.at + t.h * 60 * MIN : 0, approx: 1 };
-      } else if (!here && active && !over) s.job[me] = { none: 1 };
-    }
-    save(s);
-    if (scr) workers(scr);
-    // Нажатие только запоминаем, саму кнопку не трогаем
-    document.addEventListener('click', (e) => {
-      const b = e.target && e.target.closest && e.target.closest('input[type=button], input[type=submit], button, a');
-      const h = b && /^\s*Работать\s+(\d+)\s+час/.exec(b.value || b.textContent || '');
-      if (!h) return;
-      const q = load();
-      q.tryAt = { me, id, h: +h[1], at: Date.now() };
-      save(q);
-    }, true);
-    return;
-  }
+  if (!isWalk) return;
 
   // ---------- Outland ----------
   const hm = (t) => new Date(t + 3 * 60 * MIN).toISOString().slice(11, 16);           // игровое время
