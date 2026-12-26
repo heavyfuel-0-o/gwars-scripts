@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      4.54
+// @version      4.55
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -3854,12 +3854,15 @@ var GW_WRANGE = (function () {
   const KEY = 'gw_shop_fav';
   const load = () => { try { const a = JSON.parse(localStorage.getItem(KEY)); return Array.isArray(a) ? a : []; } catch (e) { return []; } };
 
-  // Карточка предмета: строка с названием, под ней строка со «Стоимость:» и ссылкой-картинкой на предмет.
+  // Карточка предмета: строка с названием, под ней строка со «Стоимость:» / «Вес:» и ссылкой-картинкой на предмет
+  // (у предметов, которые продаются только в частных магазинах, цены нет — только вес).
   // ПК: каждая карточка — отдельная таблица. Мобильная: все в одной таблице, карточка — строки до следующей
-  const cards = [];
+  const cards = [], rows = new Set();
   for (const b of document.querySelectorAll('td > b')) {
-    if (b.textContent.trim() !== 'Стоимость:') continue;
+    if (!/^(Стоимость|Вес):$/.test(b.textContent.trim())) continue;
     const row = b.closest('tr'), top = row.previousElementSibling;
+    if (rows.has(row)) continue;
+    rows.add(row);
     const pic = [...row.querySelectorAll('a[href*="item.php?item_id="]')].find((a) => a.querySelector('img'));
     const head = top && (top.querySelector('a[itemtype]') || top.querySelector('b'));
     if (pic && head) cards.push({ id: /item_id=([^#]+)/.exec(pic.getAttribute('href'))[1], head, top, table: top.closest('table') });
@@ -3873,7 +3876,7 @@ var GW_WRANGE = (function () {
   // Магазин синдиката, «Звания»: карточка — строка с rowspan и строки под ней
   if (!cards.length && location.pathname === '/sshop.php') {
     for (const img of document.querySelectorAll('td[rowspan] > img[src*="/rank"]')) {
-      const m = /\/rank(\d+)\.gif/.exec(img.getAttribute('src')), td = img.parentNode, tr = td.parentNode;
+      const m = /\/rank(\d+)\.\w+$/.exec(img.getAttribute('src')), td = img.parentNode, tr = td.parentNode;
       const head = tr.querySelector('font.redfont > b');
       if (!m || !head || !/Стоимость:/.test(tr.textContent)) continue;
       const c = { id: 'rank' + m[1], head, nodes: [tr] };
