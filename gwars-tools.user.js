@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      4.49
+// @version      4.50
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -3955,11 +3955,37 @@ var GW_WRANGE = (function () {
     for (const id in s.seen) if (id[0] !== '#') e.push(entry(id, s.seen[id]));
     return { dev: s.dev, e };
   }
+  // Ручные бои в Outland за сегодня: {day, b} — номера боёв по возрастанию, каждый как разница
+  // с предыдущим (так строка короче). При загрузке списки складываются, общий бой не удваивается.
+  const FIGHTS = 'gw_ofights';
+  const gameDay = () => new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
+  function packFights() {
+    const s = jget(FIGHTS, null);
+    if (!s || s.day !== gameDay() || !s.bids) return null;
+    let prev = 0;
+    const b = Object.keys(s.bids).map(Number).sort((x, y) => x - y).map((v) => { const d = v - prev; prev = v; return d; });
+    return b.length ? { day: s.day, b } : null;
+  }
+  function mergeFights(inc) {
+    if (inc.day !== gameDay() || !Array.isArray(inc.b)) return -1;            // вчерашние уже не нужны
+    let s = jget(FIGHTS, null);
+    s = s && typeof s === 'object' ? s : {};
+    if (s.day !== inc.day) { s.day = inc.day; s.n = 0; s.bids = {}; }
+    s.bids = s.bids || {};
+    let v = 0, added = 0;
+    for (const d of inc.b) {
+      v += +d;
+      if (!(v > 0) || s.bids[v] || (s.nav && s.nav[v])) continue;
+      s.bids[v] = 1; s.n = (s.n || 0) + 1; added++;
+    }
+    localStorage.setItem(FIGHTS, JSON.stringify(s));
+    return added;
+  }
   function packAll(withStats) {
     const keys = {};
     for (const k of KEYS) { try { const v = localStorage.getItem(k); if (v != null) keys[k] = v; } catch (e) {} }
     const out = { v: 2, keys };
-    if (withStats) { const st = packStats(jget(STATS, null)); if (st) out.st = st; }
+    if (withStats) { const st = packStats(jget(STATS, null)); if (st) out.st = st; const f = packFights(); if (f) out.of = f; }
     return out;
   }
   // Объединение: записи архива — по отпечаткам (каждая один раз), AP — по устройствам
@@ -3999,6 +4025,10 @@ var GW_WRANGE = (function () {
       const r = mergeStats(jget(STATS, null), data.st);
       localStorage.setItem(STATS, JSON.stringify(r.s));
       stats = ', статистика объединена (новых записей архива: ' + r.added + ')';
+    }
+    if (data.of) {
+      const k = mergeFights(data.of);
+      stats += k < 0 ? ', ручные бои не за сегодня — пропущены' : ', ручных боёв добавлено: ' + k;
     }
     return 'Загружено настроек: ' + n + stats + '. Перезагрузи страницу.';
   }
@@ -4140,8 +4170,8 @@ var GW_WRANGE = (function () {
       E('div', { className: 's' }, 'Перенос на другое устройство'),
       E('div', { className: 'm' }, 'Файлом: сохрани его здесь, перешли себе (например, в Telegram как файл) и открой ' +
         'в этой же панели на другом устройстве. Строкой — то же самое через буфер обмена. ' +
-        'Статистика операций объединяется без двойного счёта.'),
-      E('label', { className: 'c' }, withStats, E('span', null, 'вместе со статистикой операций')),
+        'Статистика операций и ручные бои в Outland за сегодня объединяются без двойного счёта.'),
+      E('label', { className: 'c' }, withStats, E('span', null, 'вместе со статистикой операций и ручными боями')),
       E('div', { className: 'r' },
         E('button', { onclick: () => {
           try { msg.textContent = 'Сохранён файл ' + saveFile(packAll(withStats.checked)) + ' (обычно — в «Загрузки»).'; }
