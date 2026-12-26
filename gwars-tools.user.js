@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      4.47
+// @version      4.48
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -3565,7 +3565,9 @@ var GW_WRANGE = (function () {
 // 24. Outland: где работаешь, когда зарплата и во сколько конец работы
 // ======================================================================
 // С Outland работу не посмотреть, поэтому запоминаем её, когда ты сам открываешь:
-//  • главную — объект и «осталось N минут» (мобильная: «Работа: …», ПК: «Вы работаете на объекте …»);
+//  • главную — объект и «осталось N минут» (мобильная: «Работа: …», ПК: «Вы работаете на объекте …»),
+//    а после последней зарплаты — «Вы работали в 11:43 … сможете устроиться через N минут»
+//    (мобильная: «В 11:43 персонаж закончил работу …, можно начать работу через N мин.»);
 //  • страницу объекта — «выдача (з/п): 11:42» и есть ли ты в списке работников.
 // Зарплата и бонусы за час работы приходят раз в час в одну и ту же минуту — храним минуту по объектам.
 // Если после устройства главную не открывали, конец считаем от нажатия «Работать N часов» и пишем с «≈».
@@ -3584,7 +3586,7 @@ var GW_WRANGE = (function () {
     let s = null;
     try { s = JSON.parse(localStorage.getItem(KEY)); } catch (e) {}
     s = s && typeof s === 'object' ? s : {};
-    s.job = s.job || {};     // персонаж → {id, name, end, approx} или {none: 1}
+    s.job = s.job || {};     // персонаж → {id, name, end, approx, done} или {none: 1}; done — последняя зарплата получена
     s.pay = s.pay || {};     // объект → [минута выдачи, когда видели]
     return s;
   }
@@ -3593,6 +3595,11 @@ var GW_WRANGE = (function () {
     if (ids.length > 100) ids.sort((a, b) => s.pay[a][1] - s.pay[b][1]).slice(0, ids.length - 100).forEach((k) => delete s.pay[k]);
     try { localStorage.setItem(KEY, JSON.stringify(s)); } catch (e) {}
   }
+  // ближайшая выдача: зарплата раз в час в минуту min
+  const nextPay = (min) => {
+    const hour = 60 * MIN, t = Math.floor(Date.now() / hour) * hour + min * MIN;
+    return t > Date.now() ? t : t + hour;
+  };
   const objId = (href) => +((/object\.php\?id=(\d+)/.exec(href || '') || [])[1] || 0);
 
   // Мобильная страница объекта: игра кладёт список работников в скрипт, но на экран не выводит.
@@ -3651,15 +3658,20 @@ var GW_WRANGE = (function () {
   if (isMe) {
     const s = load();
     for (const a of document.querySelectorAll('a[href*="object.php?id="]')) {
-      const t = a.parentNode.textContent.replace(/\s+/g, ' ');
-      if (!/Работа:|Вы работаете на/.test(t)) continue;
-      const m = /осталось\s+(\d+)\s*мин/.exec(t);
+      const cell = a.closest('td, div');
+      const t = cell ? cell.textContent.replace(/\s+/g, ' ') : '';
+      const done = /Вы работали в \d|персонаж закончил работу/.test(t);
+      if (!done && !/Работа:|Вы работаете на/.test(t)) continue;
+      // «осталось 72 минут» или, после последней зарплаты, «… на работу через 2 минут»; срок один и тот же
+      const m = (done ? /через\s+(\d+)\s*мин/ : /осталось\s+(\d+)\s*мин/).exec(t) || (done ? [0, 0] : null);
       if (!m) continue;
       const id = objId(a.getAttribute('href')), old = s.job[me];
       let end = Date.now() + m[1] * MIN;
       // минуты в игре целые: при повторных заходах не даём времени прыгать на минуту туда-сюда
-      if (old && old.id === id && !old.approx && old.end && Math.abs(old.end - end) <= 1.5 * MIN) end = old.end;
+      if (old && old.id === id && !old.approx && old.end &&
+          (Math.abs(old.end - end) <= 1.5 * MIN || (done && !+m[1] && old.end < end))) end = old.end;
       s.job[me] = { id, name: a.textContent.trim(), end };
+      if (done) s.job[me].done = 1;
       save(s);
       return;
     }
@@ -3680,12 +3692,14 @@ var GW_WRANGE = (function () {
     if (scr) {
       const here = new RegExp('info\\.php\\?\\s*id=' + me + '(?!\\d)').test(scr);
       const j = s.job[me], active = j && j.id === id && (!j.end || j.end > Date.now());
+      // последняя зарплата уже была: в списке нас может не быть, но срок до новой работы ещё идёт
+      const over = active && (j.done || (j.end && m && nextPay(+m[1]) > j.end));
       if (here && !active) {
         const name = document.title.replace(/\s+в\s+\[.*$/, '').trim();     // «Шахта в [G] Klamath :: GWars.io»
         const t = s.tryAt;   // последнее нажатие «Работать N часов» на этом объекте
         const ok = t && t.me === me && t.id === id && Date.now() - t.at < 10 * MIN;
         s.job[me] = { id, name, end: ok ? t.at + t.h * 60 * MIN : 0, approx: 1 };
-      } else if (!here && active) s.job[me] = { none: 1 };
+      } else if (!here && active && !over) s.job[me] = { none: 1 };
     }
     save(s);
     if (scr) workers(scr);
@@ -3724,23 +3738,23 @@ var GW_WRANGE = (function () {
     if (!j) out.push('Работа: ', link('/me.php', 'открой главную'), ' — запомню');
     else if (j.none || (ended && now - j.end > 24 * 60 * MIN)) { out.push('Не работаешь'); bg = '#f3f3f3'; bd = '#cccccc'; }
     else if (ended) {
-      out.push(el('b', 'color:#cc0000', 'Работа закончилась в ' + hm(j.end)), ' · ', link('/object.php?id=' + j.id, j.name));
+      out.push(el('b', 'color:#cc0000', 'Можно устроиться на работу', 'С ' + hm(j.end) + ' по игровому времени'), ' · ', link('/object.php?id=' + j.id, j.name));
       bg = '#fdeaea'; bd = '#e0a0a0';
     } else {
       out.push(link('/object.php?id=' + j.id, j.name));
-      const p = s.pay[j.id];
-      if (p) {
-        const hour = 60 * MIN;
-        let next = Math.floor(now / hour) * hour + p[0] * MIN;
-        if (next <= now) next += hour;
-        if (j.end && next > j.end) out.push(' · ', el('span', 'color:#777777', 'з/п больше не будет', 'До конца работы выдачи уже не будет'));
-        else out.push(' · з/п ', el('b', 'color:#1f7a1f', hm(next), 'Зарплата и бонусы за час работы'), ' (' + left(next) + ')');
-      } else out.push(' · з/п ', el('span', 'color:#777777', '?', 'Время выдачи запомню, когда откроешь страницу объекта'));
-      if (j.end) {
-        const soon = j.end - now < 15 * MIN;
-        out.push(' · до ', el('b', soon ? 'color:#cc0000' : '', (j.approx ? '≈' : '') + hm(j.end),
-          j.approx ? 'Посчитано от нажатия «Работать». Точное время — после захода на главную' : 'Конец работы, игровое время'), ' (' + left(j.end) + ')');
-      } else out.push(' · конец: ', link('/me.php', 'открой главную'));
+      const p = s.pay[j.id], next = p ? nextPay(p[0]) : 0;
+      const til = () => el('b', j.end - now < 15 * MIN ? 'color:#cc0000' : '', (j.approx ? '≈' : '') + hm(j.end),
+        j.approx ? 'Посчитано от нажатия «Работать». Точное время — после захода на главную' : 'По игровому времени');
+      if (j.end && (j.done || next > j.end)) {
+        // зарплат больше не будет: работа кончилась, но устроиться снова пока нельзя
+        out.push(' · з/п получена · новая работа с ', til(), ' (' + left(j.end) + ')');
+        bg = '#fff6dc'; bd = '#e0c98a';
+      } else {
+        if (p) out.push(' · з/п ', el('b', 'color:#1f7a1f', hm(next), 'Зарплата и бонусы за час работы'), ' (' + left(next) + ')');
+        else out.push(' · з/п ', el('span', 'color:#777777', '?', 'Время выдачи запомню, когда откроешь страницу объекта'));
+        if (j.end) out.push(' · до ', til(), ' (' + left(j.end) + ')');
+        else out.push(' · конец: ', link('/me.php', 'открой главную'));
+      }
     }
     const css = 'display:inline-block;margin:2px 0 3px;padding:2px 7px;border-radius:4px;color:#222222;background:' + bg + ';border:1px solid ' + bd;
     const tmp = document.createElement('span');
