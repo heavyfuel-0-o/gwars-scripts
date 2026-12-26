@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      4.51
+// @version      4.52
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -4259,32 +4259,45 @@ var GW_WRANGE = (function () {
     else own.after(E('br'), ...parts);       // мобильная: «Личные настройки» — последняя строка блока
   }
   function addNavy() {
+    if (document.getElementById('gws-navy')) return true;
     const bar = document.getElementById('pdanavybar') || document.getElementById('pdanavyfader');
-    if (!bar || document.getElementById('gws-navy')) return;
-    const own = [...bar.querySelectorAll('a[href$="/info.edit.php"]')].find((a) => /настройк/i.test(a.textContent));
-    const tr = own && own.closest('tr');
-    if (!tr) return;
-    const td0 = own.closest('td');
+    if (!bar) return false;
+    // Ищем по тексту: адреса пунктов в меню логотипа и в мобильном могут отличаться
+    const links = [...bar.querySelectorAll('a')], byText = (re) => links.find((a) => re.test(a.textContent.replace(/\s+/g, ' ').trim()));
+    const own = byText(/^Личные настройки$/i) || byText(/^Перевод денег$/i) || byText(/^Выход из игры$/i);
+    if (!own) return false;
+    const tr = own.closest('tr'), td0 = own.closest('td');
+    const link = menuLink(own, 'gws-navy');
+    link.removeAttribute('target');
+    if (!tr || !bar.contains(tr) || tr.querySelectorAll('a').length > 2) {   // пункты не строками таблицы
+      const item = own.parentNode !== bar && own.parentNode.querySelectorAll('a').length === 1 ? own.parentNode : null;
+      if (item) { const c = item.cloneNode(false); c.removeAttribute('id'); c.removeAttribute('onclick'); c.append(link); item.after(c); }
+      else own.after(E('br'), link);
+      return true;
+    }
     const row = tr.cloneNode(false);
     const td = td0.cloneNode(false);
-    row.removeAttribute('onclick');
-    td.removeAttribute('onclick');
+    for (const x of [row, td]) { x.removeAttribute('onclick'); x.removeAttribute('id'); }
     td.style.cursor = 'pointer';
     td.addEventListener('click', openFromMenu);   // как у пунктов игры: нажать можно на всю строку
-    td.append(menuLink(own, 'gws-navy'));
+    td.append(link);
     row.append(td);
     tr.after(row);
+    return true;
   }
   addMain();
   addNavy();
-  // ПК: ждём, пока игра добавит меню логотипа (следим только за самим body, без вложенных элементов)
-  if (!document.getElementById('pdanavyfader') && document.querySelector('[onclick*="show_supernavy"]')) {
-    const mo = new MutationObserver(() => {
-      if (!document.getElementById('pdanavyfader')) return;
-      mo.disconnect();
-      addNavy();
-    });
+  // ПК: меню логотипа игра подгружает после нажатия. Ждём его двумя способами: следим за самим body
+  // и после нажатия на логотип проверяем несколько секунд. Запросов сами не делаем.
+  if (document.querySelector('[onclick*="show_supernavy"]')) {
+    const mo = new MutationObserver(() => { if (addNavy()) mo.disconnect(); });
     mo.observe(document.body, { childList: true });
+    document.addEventListener('click', (e) => {
+      if (!(e.target && e.target.closest && e.target.closest('[onclick*="show_supernavy"]'))) return;
+      let n = 0;
+      const tick = () => { if (!addNavy() && ++n < 40) setTimeout(tick, 200); };
+      setTimeout(tick, 50);
+    }, true);
   }
   if (location.hash === '#gw-settings') open();
 })();
