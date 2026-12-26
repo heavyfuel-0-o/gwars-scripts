@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      4.57
+// @version      4.58
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -4398,8 +4398,6 @@ var GW_WRANGE = (function () {
   const cloudCode = (c) => 'GWC1:' + btoa(c.tok + '|' + (c.gist || ''));
   const KEY_URL = 'https://github.com/settings/personal-access-tokens/new?name=GWars+cloud&description=' +
     encodeURIComponent('Синхронизация скрипта GWars') + '&gists=write';
-  // Раздел виден автору, а остальным — если облако уже подключено или панель открыта по адресу me.php#gw-cloud
-  const showCloud = () => GW_ME.id === 2263840 || !!cget() || location.hash === '#gw-cloud';
   function cloudBox() {
     const box = E('div'), out = E('div', { className: 'msg' });
     const say = (t) => { out.textContent = t; };
@@ -4416,7 +4414,16 @@ var GW_WRANGE = (function () {
         const inp = E('input', { type: 'password', className: 'l', style: 'width:100%;box-sizing:border-box', autocomplete: 'off', placeholder: 'Ключ GitHub или строка GWC1 с другого устройства' });
         box.replaceChildren(
           E('div', { className: 'm' }, 'Сам держит одинаковыми статистику операций, ручные бои, работу, настройки и избранное на твоих устройствах. ' +
-            'Данные лежат в закрытой заметке (Gist) в твоём аккаунте GitHub. Нужен ключ с одним правом: Gists. Без ключа облако выключено.'),
+            'Данные лежат в закрытой заметке (Gist) в твоём аккаунте GitHub, у каждого игрока — своя. Без ключа облако выключено.'),
+          E('details', null, E('summary', null, 'Как включить'),
+            E('ol', null,
+              E('li', null, 'Заведи бесплатный аккаунт на github.com, если его нет.'),
+              E('li', null, 'Начни с устройства, где всё настроено как надо: на остальных настройки заменятся на его.'),
+              E('li', null, 'Нажми «Проверить связь».'),
+              E('li', null, 'Нажми «Создать ключ на GitHub». В правах должно быть только Gists: Read and write (раздел Account). Выбери срок и создай ключ — GitHub покажет его один раз.'),
+              E('li', null, 'Вставь ключ в поле и нажми «Подключить».'),
+              E('li', null, 'Нажми «Подключить другое устройство», перешли строку себе и вставь её в это же поле там.')),
+            E('div', null, 'Ключ и строку никому не давай: с ними можно читать и менять твои заметки. Если утекли — удали ключ на GitHub.')),
           E('div', { className: 'r' }, E('button', { onclick: (e) => busy(e, 'Проверяю…', async () => { await api('', 'GET', '/'); return 'Связь с GitHub есть, облако будет работать.'; }) }, 'Проверить связь'),
             E('a', { href: KEY_URL, target: '_blank', rel: 'noopener noreferrer' }, 'Создать ключ на GitHub')),
           inp,
@@ -4485,12 +4492,13 @@ var GW_WRANGE = (function () {
     '#gws input[type=number]{width:70px} #gws input.l{width:150px}' +
     '#gws textarea{width:100%;box-sizing:border-box;height:54px;font:10px monospace}' +
     '#gws .note{background:#fff3c4;border:1px solid #e0c060;border-radius:4px;padding:5px 7px;margin:8px 0}' +
+    '#gws summary{cursor:pointer;font-weight:bold;padding:4px 0}#gws details{font-size:11px;margin-bottom:4px}#gws ol{margin:2px 0 6px;padding-left:20px}#gws li{margin:3px 0}' +
     '#gws .msg{font-size:11px;margin-top:4px}#gws button{font-size:12px}#gws .m{opacity:.7;font-size:11px}';
 
   function close() {
     if (!panel) return;
     panel.remove(); bg.remove(); panel = bg = note = null;
-    if (/^#gw-(settings|cloud)$/.test(location.hash)) try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+    if (location.hash === '#gw-settings') try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
   }
   function open() {
     if (panel) return;
@@ -4552,7 +4560,8 @@ var GW_WRANGE = (function () {
         return E('div', { className: 'r' }, E('span', null, text), inp);
       }),
 
-      showCloud() && [E('div', { className: 's' }, 'Облако'), cloudBox()],
+      E('div', { className: 's' }, 'Облако (по желанию)'),
+      cloudBox(),
 
       E('div', { className: 's' }, 'Перенос на другое устройство'),
       E('div', { className: 'm' }, 'Файлом: сохрани его здесь, перешли себе (например, в Telegram как файл) и открой ' +
@@ -4686,5 +4695,5 @@ var GW_WRANGE = (function () {
       setTimeout(tick, 50);
     }, true);
   }
-  if (/^#gw-(settings|cloud)$/.test(location.hash)) open();
+  if (location.hash === '#gw-settings') open();
 })();
