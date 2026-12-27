@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      5.4
+// @version      5.5
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата; 11) ярость и режим координатора в бою
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -5711,9 +5711,9 @@ var GW_BLEED = (function () {
         fileInp.value = '';
       } });
     let resetArmed = 0;
-    const roster = rosterBox(), showRoster = () => { roster.style.display = cur.settings.dcCoord ? '' : 'none'; };
-    showRoster();
-    fields = [showRoster];
+    // Всё «Координатору» видно только при включённом режиме координатора
+    const forCoord = [rosterBox()], showCoord = () => { forCoord.forEach((el) => { el.style.display = cur.settings.dcCoord ? '' : 'none'; }); };
+    fields = [showCoord];
 
     panel = E('div', { id: 'gws' },
       E('div', { className: 'h' }, 'Настройки скрипта' + ver, E('span', { className: 'x', title: 'Закрыть', onclick: close }, '✕')),
@@ -5723,7 +5723,7 @@ var GW_BLEED = (function () {
         E('div', { className: 'g' }, title),
         list.map(([k, text]) => {
           const inp = E('input', { type: 'checkbox', checked: !!cur.settings[k],
-            onchange: (e) => { cur.settings[k] = e.target.checked; savePrefs(); showRoster(); } });
+            onchange: (e) => { cur.settings[k] = e.target.checked; savePrefs(); showCoord(); } });
           fields.push(() => { inp.checked = !!cur.settings[k]; });
           return E('label', { className: 'c' }, inp, E('span', null, text));
         }),
@@ -5745,10 +5745,12 @@ var GW_BLEED = (function () {
             onchange: (e) => { const v = parseFloat(e.target.value); if (!isNaN(v)) { cur.config[k] = v; savePrefs(); } } });
         }
         fields.push(() => { inp.value = type === 'list' ? (cur.config[k] || []).join(', ') : cur.config[k]; });
-        return E('div', { className: 'r' }, E('span', null, text), inp);
+        const row = E('div', { className: 'r' }, E('span', null, text), inp);
+        if (/^Координатору/.test(text)) forCoord.push(row);
+        return row;
       }),
 
-      roster,
+      forCoord[0],
 
       E('div', { className: 's' }, 'Облако (по желанию)'),
       cloudBox(),
@@ -5794,6 +5796,7 @@ var GW_BLEED = (function () {
         ', синдикат ', E('a', { href: '/syndicate.php?id=3965' }, '#3965 «Лупни»'),
         ' · написан вместе с Claude Opus 5.5')
     );
+    showCoord();
     bg = E('div', { id: 'gws-bg', onclick: close });
     document.documentElement.append(bg, panel);   // вне body — переживает перерисовку страницы
     const to = typeof at === 'string' && document.getElementById(at);
