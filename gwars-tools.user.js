@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      5.2
+// @version      5.3
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата; 11) ярость и режим координатора в бою
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -4662,6 +4662,7 @@ var GW_BLEED = (function () {
 .gwc .bar{position:relative;display:flex;justify-content:space-between;gap:4px;height:19px;line-height:17px;padding:0 4px;border:1px solid #a9cfa9;border-radius:3px;background:#fff;overflow:hidden}
 .gwc .bar i{position:absolute;left:0;top:0;bottom:0;background:#b5e3b5}.gwc .bar b,.gwc .bar span{position:relative;overflow:hidden;text-overflow:ellipsis}.gwc .bar span{flex:none;color:#335533}
 .gwc .rg .bar{border-color:#ff8c00;box-shadow:0 0 0 1px #ff8c00}.gwc .rg .bar i{background:#ffc46b}
+.gwc .bd .nk{padding:3px 2px}.gwc .bd .bar{border-color:#cc0000;box-shadow:0 0 0 1px #cc0000}.gwc .bd.rg .bar{border-color:#ff8c00;box-shadow:0 0 0 2px #cc0000}
 .gwc tr.on{background:#cfe0ff!important}.gwc tr.tg{background:#ffd3d3!important}.gwc tr.no{opacity:.45}
 .gwc .ok{color:#1b7e2a;font-weight:bold}.gwc .bad{color:#cc0000;font-weight:bold}.gwc .mut{color:#668866}
 .gwc .sk{display:inline-block;min-width:18px;padding:0 2px;border-radius:3px;background:#dfe7f7;color:#223a7a;text-align:center;font-size:7pt}.gwc .sk.a{background:#30449e;color:#fff}.gwc .sk.f{background:none;color:#99bb99}
@@ -4716,7 +4717,7 @@ var GW_BLEED = (function () {
     for (const f of list.slice().sort((x, y) => by(x) - by(y) || x.num - y.num)) {
       const bl = bleed(f), rage = f.hp * 2 < f.max, hit = other.filter((o) => (foe ? can(o, f) : can(f, o)));
       const unk = foe ? other.some((o) => can(o, f) === null) : f.reach === null;
-      let cls = 'r' + (rage ? ' rg' : '');
+      let cls = 'r' + (rage ? ' rg' : '') + (bl ? ' bd' : '');
       if (foe ? sel.tgt === f.id : sel.who.includes(f.id)) cls += foe ? ' tg' : ' on';
       else if (foe ? who.length && !tgt && who.every((w) => can(w, f) === false) : tgt && can(f, tgt) === false) cls += ' no';
       const lc = !foe && tgt ? (can(f, tgt) ? 'ok' : can(f, tgt) === false ? 'bad' : '') : '';
