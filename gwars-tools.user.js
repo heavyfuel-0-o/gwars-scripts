@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      5.3
+// @version      5.4
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата; 11) ярость и режим координатора в бою
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -1410,6 +1410,7 @@ var GW_WRANGE = (function () {
   const typeBy = {};
   let grp = '';
   for (const k of Object.keys(BASE)) { if (k in GROUP) grp = GROUP[k]; typeBy[norm(k).toLowerCase()] = grp; }
+  typeBy['акс'] = 'auto';
   const type = (name) => (PISTOL.has(bare(name)) ? 'pistols' : { 'А': 'auto', 'С': 'snipe', 'П': 'heavy' }[(/^ПР-23\s*\[([АСП])\d/.exec(norm(name)) || [])[1]] || typeBy[bare(name)] || '');
   // Подарочная ПР-23: дальность — число в названии («ПР-23 [А42+]» → 42)
   const gift = (n) => +(/^ПР-23\s*\[\D*(\d{2})/.exec(n) || [])[1] || 0;
@@ -1478,7 +1479,7 @@ var GW_WRANGE = (function () {
   }
 
   return {
-    calc, kind, type,
+    calc, kind, type, names: Object.keys(BASE).concat('АКС'), MOD,
     known: (name) => !!gift(norm(name)) || bare(name) in baseKey,
     // { r: дальность (меньшая из рук), names, missing: [оружие без известной дальности] }
     get() {
@@ -1488,6 +1489,140 @@ var GW_WRANGE = (function () {
       const known = rs.filter(Boolean);
       return { r: known.length ? Math.min(...known) : 0, names, missing, kinds: names.map(kind) };
     },
+  };
+})();
+
+// ======================================================================
+// 26а. Состав для замен (режим координатора): кто с каким оружием может войти
+// ======================================================================
+// Список вставляют в настройках, строка на бойца: «ник оружие1, оружие2». Оружие — название или его часть
+// (Outrider, Mk6 [SBD], ПР-23 А44), тип с дальностью (автомат 43) или просто дальность (36). 0 — войти, чтобы сдвинуть центр.
+// Хранится в localStorage gw_coord_roster. В обычный перенос настроек не попадает: там секреты синдиката.
+var GW_ROSTER = (function () {
+  'use strict';
+  const KEY = 'gw_coord_roster';
+  const norm = (x) => String(x || '').replace(/[\u00a0\s]+/g, ' ').trim();
+  const nkey = (x) => norm(x).replace(/\s*\[NPC\]$/i, '').replace(/ё/g, 'е').toLowerCase();
+  // Похожие русские и латинские буквы считаем одинаковыми, пробелы, дефисы и кавычки не важны
+  const LAT = { а: 'a', в: 'b', е: 'e', ё: 'e', к: 'k', м: 'm', н: 'h', о: 'o', р: 'p', с: 'c', т: 't', х: 'x', у: 'y' };
+  const flat = (x) => x.toLowerCase().replace(/[^a-zа-яё0-9]/g, '').replace(/[авеёкмнорстху]/g, (c) => LAT[c]);
+  const GREN = /^(EMP-|ОР-|HG-|РГ[ДН]|РКГ|MDN|M67$|M84$|M34 Ph|M14 Thermite|Frag |Mk-\d Frag|Граната)| HG$/;
+  // Русская запись английского названия: «арк-50», «обсидиан», «ар-62» — сравниваем по звучанию
+  const SND = { а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'e', з: 's', и: 'i', й: 'i', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'h', c: 'k', z: 's', x: 'ks', w: 'v', y: 'i' };
+  const sound = (x) => x.toLowerCase().replace(/[^a-zа-яё0-9]/g, '').replace(/[а-яёczxwy]/g, (c) => SND[c] || c);
+  const SLANG = [[/^аут(райдер)?$/i, 'Outrider'], [/^(рэт|рет|рат)т?лер$/i, 'Rattler'], [/^вайлдк[эе]т$/i, 'Wildcat'], [/^бри[дт]?чер$/i, 'Breacher'], [/^вангард$/i, 'Vanguard']];
+  let index = null;
+  const names = () => index || (index = GW_WRANGE.names.filter((n) => !GREN.test(n)).map((n) => {
+    const w = n.split(/[\s-]+/);
+    return { n, full: flat(n), tails: w.map((_, i) => flat(w.slice(i).join(' '))), words: w.map(flat), snd: w.map((_, i) => sound(w.slice(i).join(' '))) };
+  }));
+  function find(q) {                                      // часть названия → [подходящие названия]
+    for (const [re, n] of SLANG) if (re.test(q)) q = n;
+    const f = flat(q), all = names();
+    if (f.length < 2 || !/^[a-zа-яё0-9]/i.test(q)) return [];
+    let hit = all.filter((x) => x.full === f);
+    if (!hit.length) hit = all.filter((x) => x.words.includes(f));
+    if (!hit.length && f.length > 2) hit = all.filter((x) => x.full.startsWith(f));
+    if (!hit.length && f.length > 2) hit = all.filter((x) => x.tails.some((t) => t.startsWith(f)));
+    if (!hit.length && f.length > 3 && /[а-яё]/i.test(q)) { const z = sound(q); hit = all.filter((x) => x.snd.some((t) => t.startsWith(z))); }
+    return hit.map((x) => x.n);
+  }
+  const TYPES = [[/^(грен|гранат)/i, 'explosives', 'гранатомёт'], [/^(авто?|автомат\S*)$/i, 'auto', 'автомат'], [/^(сна?йп|снипа?|снайп)\S*$/i, 'snipe', 'снайперка'],
+    [/^(пул[её]м|пулик)\S*$/i, 'heavy', 'пулемёт'], [/^дроб\S*$/i, 'sgun', 'дробовик'], [/^(пп|пист\S*)$/i, 'pistols', 'ПП']];
+  const TWO = /^(HK|SIG|Beretta|FN|Barrett?|CZ|Steyr|Remington|Savage|Thales|Colt|MG|M|ПК)$/i;
+  function short(n) {                                     // «Outrider SPR [FS]» → «Outrider»
+    const g = /^ПР-23\s*\[(\D)(\d+)/.exec(n);
+    if (g) return 'ПР-23 ' + g[1] + g[2];
+    const w = n.replace(/\s*\[[^\]]*\]/g, '').replace(/^(SMG|ПП|Пулем[её]т|Винтовка|Карабин)\s+(?=\S)/, '').split(' ');
+    return w.slice(0, TWO.test(w[0]) ? 2 : 1).join(' ');
+  }
+  // Одно оружие → { n, s: коротко, r: дальность, t: тип } или { err }. loose — незнакомое название с дальностью тоже годится
+  // «Кобальт + HAWK» — разное в двух руках: встаёт по меньшей дальности (r), достаёт по большей (far)
+  function pair(l) {
+    const r = Math.min(...l.map((g) => g.r)), far = Math.max(...l.map((g) => g.r)), same = l.every((g) => g.n === l[0].n);
+    const g = { n: same ? l[0].n : l.map((x) => x.n).join(' + '), s: same ? l[0].s : l.map((x) => x.s).join('+'), r, t: (l.find((x) => x.t && x.t !== 'pistols') || l[0]).t };
+    if (far > r) g.far = far;
+    return g;
+  }
+  function gun(text, loose) {
+    let q = norm(text);
+    if (/\s\+\s/.test(q)) { const l = q.split(/\s\+\s/).map((x) => gun(x, loose)); return l.find((g) => g.err) || pair(l); }
+    if (/^0$|^без оружия$/i.test(q)) return { n: 'дальность 0', s: '0', r: 0, t: '' };
+    if (/^\d{1,2}$/.test(q)) return { n: 'дальность ' + (+q), s: '', r: +q, t: '' };
+    const pr = /^пр[\s-]*23\s*\[?\s*([асспacp])\s*(\d{2})\s*\+?\s*\]?$/i.exec(q);
+    if (pr) { const n = 'ПР-23 [' + ({ a: 'А', c: 'С', p: 'П' }[pr[1].toLowerCase()] || pr[1].toUpperCase()) + pr[2] + '+]'; return { n, s: short(n), r: +pr[2], t: GW_WRANGE.type(n) }; }
+    const mods = [];
+    q = norm(q.replace(/\[([^\]]*)\]/g, (_, m) => { mods.push(norm(m).toUpperCase()); return ' '; }));
+    for (let m; (m = /^(.+?)\s([a-z]{0,4}\+[a-z]{0,4}|[a-z]{2,3})$/i.exec(q)) && (m[2].includes('+') || m[2].toUpperCase() in GW_WRANGE.MOD);) { mods.unshift(m[2].toUpperCase()); q = m[1]; }
+    let r = null, hit = find(q);
+    const num = /^(.+?)\s(\d{1,2})$/.exec(q);
+    if (!hit.length && num) { r = +num[2]; q = num[1]; hit = find(q); }
+    for (const [re, t, n] of TYPES) if (re.test(q)) return r === null ? { err: '«' + norm(text) + '»: допиши дальность' } : { n: n + ' ' + r, s: n, r, t };
+    if (hit.length > 1) {
+      if (r === null) return { err: '«' + norm(text) + '»: подходит несколько (' + hit.slice(0, 3).join(', ') + (hit.length > 3 ? '…' : '') + ')' };
+      return { n: q + ' ' + r, s: q, r, t: '' };
+    }
+    if (!hit.length) return loose && r !== null ? { n: q + ' ' + r, s: q, r, t: '' } : { err: 'не знаю оружие «' + norm(text) + '»' };
+    const n = hit[0] + (mods.length ? ' ' + mods.map((m) => '[' + m + ']').join('') : '');
+    if (r === null) r = GW_WRANGE.calc(n);
+    return r || GW_WRANGE.known(n) ? { n, s: short(n), r, t: GW_WRANGE.type(n) } : { err: '«' + norm(text) + '»: допиши дальность' };
+  }
+  const list = (x) => x.split(/[,;\t]/).map(norm).filter(Boolean);
+  function split(line) {                                  // строка → [ник, [оружие…]]
+    for (const re of [/\t+/, /\s*:\s*/, /\s+[-–—]\s+/, /\s*=\s*/]) {
+      const m = re.exec(line);
+      if (!m || !norm(line.slice(0, m.index))) continue;
+      const g = list(line.slice(m.index + m[0].length));
+      if (g.length && g.some((x) => !gun(x, true).err)) return [norm(line.slice(0, m.index)), g];
+    }
+    const g = list(line), w = (g[0] || '').split(' ');
+    for (const ok of [(x) => !gun(x).err, (x) => /допиши|несколько/.test(gun(x).err || '')])
+      for (let i = 1; i < w.length; i++) if (ok(w.slice(i).join(' '))) return [w.slice(0, i).join(' '), [w.slice(i).join(' ')].concat(g.slice(1))];
+    if (w.length > 2 && /^\d{1,2}$/.test(w[w.length - 1])) return [w.slice(0, -2).join(' '), [w.slice(-2).join(' ')].concat(g.slice(1))];
+    if (w.length > 1) return [w.slice(0, -1).join(' '), [w[w.length - 1]].concat(g.slice(1))];
+    return [g[0], g.slice(1)];
+  }
+  function parse(text) {                                  // → { by: {ник: {name, v: [варианты]}}, bad: [непонятое] }
+    const by = {}, bad = [];
+    String(text || '').split(/\r?\n/).forEach((raw, i) => {
+      if (!norm(raw)) return;
+      const [name, guns] = split(raw.trim());
+      const v = [];
+      if (!guns.length) bad.push('строка ' + (i + 1) + ': у «' + name + '» нет оружия');
+      for (const x of guns) { const g = gun(x, true); if (g.err) bad.push('строка ' + (i + 1) + ': ' + g.err); else v.push(g); }
+      if (!v.length) return;
+      const o = by[nkey(name)] || (by[nkey(name)] = { name, v: [] });
+      for (const g of v) if (!o.v.some((x) => x.n === g.n && x.r === g.r)) o.v.push(g);
+    });
+    return { by, bad };
+  }
+  const text = () => { try { return localStorage.getItem(KEY) || ''; } catch (e) { return ''; } };
+  let was = null, got = null;
+  const get = () => { const t = text(); if (t !== was) { was = t; got = parse(t); } return got; };
+  // Что в руках сейчас: читаем со страницы персонажа, которую открыл сам координатор. gw_coord_seen: {id: {t, g: [оружие], b: граната}}
+  const SEEN = 'gw_coord_seen';
+  const seenAll = () => { try { return JSON.parse(localStorage.getItem(SEEN)) || {}; } catch (e) { return {}; } };
+  const pid = location.pathname === '/info.php' && (/[?&]id=(\d+)/.exec(location.search) || [])[1];
+  if (GW_SETTINGS.dcCoord && pid && /Вооружение/.test(document.body.textContent)) {
+    const g = [], re = /(?:Правая|Левая) рука(?:(?!<br|<\/tr|рука)[\s\S]){0,200}?<a [^>]*item\.php[^>]*>([^<]*)/g, div = document.createElement('div');
+    for (let m; (m = re.exec(document.body.innerHTML));) { div.innerHTML = m[1]; g.push(norm(div.textContent)); }
+    const b = [...document.querySelectorAll('a[href*="item.php"]')].map((a) => norm(a.textContent)).find((n) => GREN.test(n)) || '';
+    const all = seenAll();
+    for (const k in all) if (Date.now() - all[k].t > 86400000) delete all[k];
+    all[pid] = { t: Date.now(), g, b };
+    try { localStorage.setItem(SEEN, JSON.stringify(all)); } catch (e) {}
+  }
+  return {
+    KEY, SEEN, parse, text, get,
+    // { t: когда открывали, g: названия, b: граната, v: вариант для очереди замен или null }
+    seen: (id) => {
+      const x = seenAll()[id];
+      if (!x) return null;
+      const l = x.g.map((n) => ({ n, s: short(n), r: GW_WRANGE.calc(n), t: GW_WRANGE.type(n) }));
+      return { t: x.t, g: x.g, b: x.b, v: l.length && l.every((z) => z.r) ? pair(l) : l.length ? null : { n: 'без оружия', s: '0', r: 0, t: '' } };
+    },
+    of: (name) => (get().by[nkey(name)] || { v: [] }).v,
+    set: (t) => { try { if (norm(t)) localStorage.setItem(KEY, t); else localStorage.removeItem(KEY); } catch (e) {} window.dispatchEvent(new Event('gw-roster')); },
   };
 })();
 
@@ -4622,7 +4757,7 @@ var GW_BLEED = (function () {
     for (const x of res) {
       if (x.pos === null) { x.hit = []; continue; }
       const en = P[x.p.foe ? me : he];
-      x.hit = en.map((e) => ({ f: e.f, d: Math.abs(e.pos - x.pos) })).filter((e) => e.d <= +x.p.r).sort((u, v) => u.d - v.d);
+      x.hit = en.map((e) => ({ f: e.f, d: Math.abs(e.pos - x.pos) })).filter((e) => e.d <= (x.p.far || +x.p.r)).sort((u, v) => u.d - v.d);
       x.near = en.length ? Math.min(...en.map((e) => Math.abs(e.pos - x.pos))) : null;
     }
     return res;
@@ -4643,6 +4778,45 @@ var GW_BLEED = (function () {
       for (let k = 0; k < 3; k++) for (let i = 0; i < cur.length; i++) for (let j = i + 1; j < cur.length; j++) {
         const n = cur.slice(); [n[i], n[j]] = [n[j], n[i]];
         if (score(fill(n)) > score(fill(cur))) { cur = n; see(cur); }
+      }
+    }
+    return best;
+  }
+
+  // Своим из очереди — и порядок, и оружие из загруженного состава
+  const withGun = (p, g) => Object.assign({}, p, { r: g.r, far: g.far, w: g.n });
+  // Варианты бойца: что сейчас в руках (если открывали его страницу) и что записано в составе
+  function vars(p) {
+    const s = GW_ROSTER.seen(p.id), v = GW_ROSTER.of(p.name);
+    return s && s.v ? [Object.assign({ now: true }, s.v)].concat(v.filter((g) => g.n !== s.v.n && !(g.s === s.v.s && g.r === s.v.r))) : v;
+  }
+  function bestGuns(plan) {
+    const own = plan.filter((p) => !p.foe && (p.r !== null || vars(p).length));
+    const opts = own.map((p) => { const v = vars(p); return v.length ? v.map((g) => withGun(p, g)) : [p]; });
+    const slots = plan.map((p, i) => (own.includes(p) ? i : -1)).filter((i) => i >= 0);
+    const put = (l) => { const q = plan.slice(); l.forEach((p, k) => { q[slots[k]] = p; }); return q; };
+    let best = plan, bs = score(plan), size = 1;
+    const see = (l) => { const q = put(l), v = score(q); if (v > bs + 1e-9) { bs = v; best = q; return true; } return false; };
+    opts.forEach((o, i) => { size *= o.length * (i + 1); });
+    if (size <= 8000) {
+      const go = (a, rest) => { if (!rest.length) see(a); rest.forEach((o, i) => { const r = rest.filter((_, j) => j !== i); o.forEach((p) => go(a.concat(p), r)); }); };
+      go([], opts);
+      return best;
+    }
+    // длинная очередь: от нескольких начальных расстановок улучшаем обменами мест и сменой оружия
+    const by = {};
+    own.forEach((p, i) => { by[p.id] = opts[i]; });
+    const pick = (o, f) => o.slice().sort(f)[0], up = (a, b) => a.r - b.r, dn = (a, b) => b.r - a.r;
+    for (const start of [opts.map((o) => pick(o, dn)).sort(up), opts.map((o) => pick(o, up)).sort(up), opts.map((o) => pick(o, dn)).sort(dn)]) {
+      let cur = start, cs = score(put(cur));
+      see(cur);
+      for (let more = true, k = 0; more && k < 6; k++) {
+        more = false;
+        const test = (n) => { const v = score(put(n)); if (v > cs + 1e-9) { cur = n; cs = v; more = true; see(n); } };
+        for (let i = 0; i < cur.length; i++) {
+          for (const p of by[cur[i].id]) if (p.w !== cur[i].w) { const n = cur.slice(); n[i] = p; test(n); }
+          for (let j = i + 1; j < cur.length; j++) { const n = cur.slice(); [n[i], n[j]] = [n[j], n[i]]; test(n); }
+        }
       }
     }
     return best;
@@ -4669,6 +4843,7 @@ var GW_BLEED = (function () {
 .gwc a{color:#004400;font-size:8pt;text-decoration:none;cursor:pointer}
 .gwc .bt{display:inline-block;padding:2px 8px;border:1px solid #88bb88;border-radius:10px;background:#fff}.gwc .bt.x{background:#2e7d32;color:#fff;border-color:#2e7d32}.gwc .bt.s{background:#30449e;color:#fff;border-color:#30449e}
 .gwc .bar .bl{margin-right:auto;display:flex;align-self:center}.gwc .kl{margin-left:auto;padding:0 4px;border-radius:3px;background:#cc0000;color:#fff;position:relative;flex:none}
+.gwc .wt{margin-top:4px;padding-top:3px;border-top:1px dashed #99cc99}.gwc .wt tr{border-top:1px solid #e3f0e3}.gwc.m .wt td{padding:4px 3px}
 .gwc .bx{margin-top:5px;padding:5px 6px;border-top:1px dashed #99cc99}.gwc .cmd{flex:1 1 240px;padding:3px 6px;border:1px solid #99cc99;border-radius:3px;background:#fff;min-height:21px;font-weight:bold;white-space:normal;word-break:break-word}
 .gwc .fl{display:flex;flex-wrap:wrap;gap:4px 5px;align-items:center}.gwc input,.gwc select{font-size:8pt;padding:1px 2px}
 .gwc.m{font-size:9pt}.gwc.m td,.gwc.m a,.gwc.m .bar{font-size:9pt}.gwc.m .bar{height:26px;line-height:24px}.gwc.m .gwc-2{display:block}.gwc.m .bt{padding:5px 11px;border-radius:14px}
@@ -4807,16 +4982,33 @@ var GW_BLEED = (function () {
     }
     return '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" style="display:block;margin:4px 0;max-height:' + H * 1.2 + 'px">' + s + '</svg>';
   }
+  const candSide = (x) => (T.synds.foe.includes(x.synd) && !T.synds.our.includes(x.synd) ? 'foe' : 'our');
+  // Под таблицей команды: кто может войти и что у него в руках. Ник открывает страницу персонажа в новой вкладке,
+  // оттуда скрипт и узнаёт оружие; сам он ничего не открывает.
+  function waitBox(foe) {
+    const l = T.cand.filter((x) => (candSide(x) === 'foe') === foe);
+    if (!l.length) return '';
+    const rows = l.map((x) => [x, GW_ROSTER.seen(x.id)]), n = rows.filter((r) => r[1]).length;
+    const ago = (t) => { const m = Math.floor((Date.now() - t) / 60000); return m < 1 ? 'сейчас' : m < 60 ? m + ' мин' : Math.floor(m / 60) + ' ч'; };
+    return '<div class="wt"><div class="mut">Готовятся войти: ' + l.length + (n < l.length ? ' · нажми на ник, чтобы узнать оружие (' + n + ' из ' + l.length + ')' : '') + '</div><table>' + rows.map(([x, s]) => {
+      const g = s && s.v, old = s && Date.now() - s.t > 600000;
+      return '<tr><td class="gi">' + (g && GUN[g.t] ? '<img src="https://images.gwars.io/i/wargroup/skill_combat_' + g.t + '.svg" width="15" height="15" alt="" title="' + esc(GUN[g.t]) + '">' : '') + '</td>' +
+        '<td style="text-align:left"><a href="/info.php?id=' + x.id + '" target="_blank" rel="noopener" title="Открыть страницу персонажа">' + (s ? '' : '<u>') + '<b>' + esc(nick(x.name)) + '</b>' + (s ? '' : '</u>') + '</a></td>' +
+        '<td style="text-align:left;width:99%;white-space:normal">' + (s ? esc([...new Set(s.g)].join(' + ') || 'без оружия') + (g && s.g.length ? ' <b>' + (g.far ? g.r + '–' + g.far : g.r) + '</b>' : '') + (s.b ? ' <span class="mut">· ' + esc(s.b) + '</span>' : '') : '<span class="mut">' + (esc(GW_ROSTER.of(x.name).map((v) => (v.s && v.s !== '0' ? v.s + ' ' : '') + v.r).join(' / ')) || '?') + '</span>') + '</td>' +
+        '<td class="' + (old ? 'bad' : 'mut') + '" title="Когда ты открывал его страницу">' + (s ? ago(s.t) : '') + '</td><td><a data-add="' + x.id + '" title="В очередь замен">＋</a></td></tr>';
+    }).join('') + '</table></div>';
+  }
   function planBox() {
     const inPlan = new Set(sel.plan.map((p) => p.id));
-    const side = (x) => (T.synds.foe.includes(x.synd) && !T.synds.our.includes(x.synd) ? 'foe' : 'our');
+    const side = candSide;
     const free = T.cand.filter((x) => !inPlan.has(x.id)), ours = free.filter((x) => side(x) === 'our'), foes = free.filter((x) => side(x) === 'foe');
-    const chip = (x, foe) => '<span class="bt"' + (foe ? ' style="border-color:#cc8888"' : '') + '><a data-add="' + x.id + '" title="В очередь">＋ ' + esc(x.name) + (T.rng['u' + x.id] ? ' <span class="mut">' + T.rng['u' + x.id][0] + '</span>' : '') + '</a> <a data-copy="' + esc(nick(x.name)) + '" title="Скопировать ник">⧉</a></span>';
+    const chip = (x, foe) => '<span class="bt"' + (foe ? ' style="border-color:#cc8888"' : '') + '><a data-add="' + x.id + '" title="В очередь">＋ ' + esc(x.name) + ((l) => (l ? ' <span class="mut">' + l + '</span>' : ''))(vars(x).map((g) => g.r).join('/') || (T.rng['u' + x.id] || [])[0]) + '</a> <a data-copy="' + esc(nick(x.name)) + '" title="Скопировать ник">⧉</a></span>';
     let h = '<div class="bx"><div class="fl"><b>Замены</b><span class="mut">центр ' + (T.c === null ? '?' : sign(T.c)) + (T.slots.our === null ? '' : ' · осталось наших ' + T.slots.our) + (T.slots.foe === null ? '' : ', у врага ' + T.slots.foe) + '</span>';
     if (sel.plan.filter((p) => !p.foe).length > 1) h += '<a class="bt" data-act="best" title="Переставить своих так, чтобы они вместе доставали больше врагов">Подобрать порядок</a>';
+    if (sel.plan.some((p) => !p.foe && vars(p).length > 1)) h += '<a class="bt" data-act="guns" title="Перебрать и порядок, и оружие из состава, чтобы вместе доставали больше врагов">Порядок и оружие</a>';
     if (sel.plan.some((p) => !p.foe)) h += '<a class="bt x" data-act="enter">В чат</a>';
     if (sel.plan.length) h += '<a class="bt" data-act="noplan">✕</a>';
-    h += '</div>';
+    h += '<a class="bt" data-act="roster" title="Кто с каким оружием может войти. Список вставляется в настройках скрипта">Состав' + ((n) => (n ? ': ' + n : ''))(Object.keys(GW_ROSTER.get().by).length) + '</a></div>';
     if (ours.length) h += '<div class="fl" style="margin-top:4px"><span class="mut">Могут войти:</span>' + ours.map((x) => chip(x)).join('') + '</div>';
     if (foes.length) h += '<div class="fl" style="margin-top:4px"><span style="color:#990000">У врага:</span>' + foes.map((x) => chip(x, 1)).join('') + '</div>';
     if (!T.cand.length && !FIGHT) h += '<div class="mut" style="margin-top:3px">Среди наблюдателей нет тех, кто может войти</div>';
@@ -4825,13 +5017,20 @@ var GW_BLEED = (function () {
     if (res.length) {
       const opts = '<option value="">▾</option><option value="0">0 — сдвинуть ДЦ</option>' + groups().map((g) => g[1].map((r) => '<option value="' + r + '">' + esc(g[0]) + ' ' + r + '</option>').join('')).join('');
       h += strip(res) + '<table>';
+      const guns = (p, i) => {                           // варианты из состава: дальность и сколько врагов достанет с этого места
+        const v = vars(p);
+        return v.length ? '<div class="fl" style="margin:2px 0">' + v.map((g, k) => {
+          const y = simulate(sel.plan.map((q, j) => (j === i ? withGun(q, g) : q)))[i];
+          return '<a class="bt' + (p.w === g.n ? ' s' : '') + '" data-gun="' + i + ':' + k + '" title="' + esc((g.now ? 'Сейчас в руках: ' : '') + g.n + ', дальность ' + g.r + (g.far ? '–' + g.far : '') + (y.pos === null ? '' : ': достанет ' + y.hit.length)) + '">' + (g.now ? '✋ ' : '') + esc(g.s && g.s !== '0' ? g.s + ' ' + (g.far || g.r) : String(g.r)) + (y.pos === null ? '' : ' → ' + y.hit.length) + '</a>';
+        }).join('') + '</div>' : '';
+      };
       res.forEach((x, i) => {
         const p = x.p, col = p.foe ? '#990000' : '#003300';
         const who = x.hit.map((e) => (e.f && e.f.num ? '<b>' + e.f.num + '</b> ' : '') + esc(e.f ? nick(e.f.name) : 'наш') + ' ' + e.d).join(' · ');
         h += '<tr style="border-top:1px solid #d6ead6"><td class="mut">' + (i + 1) + '</td><td style="text-align:left;color:' + col + '"><b>' + esc(nick(p.name)) + '</b>' + (p.foe ? ' (враг)' : '') + '</td>' +
           '<td><input type="number" min="0" max="99" data-r="' + i + '" value="' + (p.r === null ? '' : p.r) + '" placeholder="дальн." style="width:52px" title="Дальность"><select data-g="' + i + '" style="width:22px" title="Выбрать из групп">' + opts + '</select></td>' +
           '<td style="text-align:left;width:99%;white-space:normal">' + (x.pos === null ? '<span class="mut">укажи дальность</span>' : 'встанет на <b>' + sign(x.pos) + '</b>' + (x.c2 !== x.c ? ' <span class="mut">(центр ' + sign(x.c) + ' → ' + sign(x.c2) + ')</span>' : '') +
-            (p.foe ? (x.hit.length ? ' · достанет наших: ' + x.hit.length : '') : x.hit.length ? ' · <span class="ok">достанет ' + x.hit.length + ':</span> ' + who : ' · <span class="' + (+p.r ? 'bad' : 'mut') + '">никого, ближайший ' + x.near + '</span>')) + '</td>' +
+            (p.foe ? (x.hit.length ? ' · достанет наших: ' + x.hit.length : '') : x.hit.length ? ' · <span class="ok">достанет ' + x.hit.length + ':</span> ' + who : ' · <span class="' + (+p.r ? 'bad' : 'mut') + '">никого, ближайший ' + x.near + '</span>')) + guns(p, i) + '</td>' +
           '<td><a data-up="' + i + '" title="Раньше">▲</a> <a data-dn="' + i + '" title="Позже">▼</a> <a data-del="' + i + '" title="Убрать">✕</a></td></tr>';
       });
       h += '</table>';
@@ -4871,19 +5070,24 @@ var GW_BLEED = (function () {
       (ui.open ? '' : '<span>наши ' + T.our.length + ' : ' + T.foe.length + ' враги</span>') +
       (T.fixed ? '' : '<span>наши — <a class="bt' + (T.side === 'red' ? ' x' : '') + '" data-side="red">красные</a> <a class="bt' + (T.side === 'blue' ? ' x' : '') + '" data-side="blue">синие</a></span>') +
       (ui.open && PDA ? '<a class="bt" data-act="full">' + (ui.full ? 'кратко' : 'все столбцы') + '</a>' : '') + (mem.from > 1 ? '<span class="mut" title="Более ранних ходов на странице не было">навыки — с хода ' + mem.from + '</span>' : '') + '</div>';
-    if (ui.open) h += '<div class="gwc-b"><div class="gwc-2"><div class="wide">' + head(T.our, false, 'Наши') + table(T.our, false, cur, decl) + '</div><div class="wide">' + head(T.foe, true, 'Враги') + table(T.foe, true, cur, decl) + '</div></div>' + lastTurn(log) + orderBox() + planBox() + '</div>';
+    if (ui.open) h += '<div class="gwc-b"><div class="gwc-2"><div class="wide">' + head(T.our, false, 'Наши') + table(T.our, false, cur, decl) + waitBox(false) + '</div><div class="wide">' + head(T.foe, true, 'Враги') + table(T.foe, true, cur, decl) + waitBox(true) + '</div></div>' + lastTurn(log) + orderBox() + planBox() + '</div>';
     root.classList.toggle('full', ui.full);
     if (root.gwHtml !== h) { root.innerHTML = root.gwHtml = h; }
     warnTyped();
   }
 
+  function enterText() {                                  // «ник ник вход»; если оружие выбрано из состава — «ник Mk6, ник Outrider вход»
+    const own = sel.plan.filter((p) => !p.foe), gun = (p) => (p.w && GW_ROSTER.of(p.name).length ? vars(p).find((g) => g.n === p.w) : null);   // просто «что в руках» в приказ не пишем
+    return own.map((p) => { const g = gun(p); return nick(p.name) + (g ? ' ' + (g.s && g.s !== '0' ? g.s : 'дальность ' + g.r) : ''); }).join(own.some(gun) ? ', ' : ' ') + ' вход';
+  }
   function addPlan(id, name, foe) {
-    const f = T.rng['u' + id];
-    sel.plan.push({ id, name, foe: !!foe, r: f ? f[0] : null });
+    const f = T.rng['u' + id], g = vars({ id, name })[0];
+    sel.plan.push(g ? withGun({ id, name, foe: !!foe }, g) : { id, name, foe: !!foe, r: f ? f[0] : null });
   }
   root.addEventListener('click', (ev) => {
     ev.stopPropagation();
-    const el = ev.target.closest('[data-copy],[data-kill],[data-side],[data-skill],[data-add],[data-up],[data-dn],[data-del],[data-sort],[data-own],[data-foe],[data-act]');
+    if (ev.target.closest('a[target]')) return;           // ссылка на персонажа — обычный переход
+    const el = ev.target.closest('[data-copy],[data-kill],[data-side],[data-skill],[data-add],[data-up],[data-dn],[data-del],[data-gun],[data-sort],[data-own],[data-foe],[data-act]');
     if (!el || /INPUT|SELECT/.test(ev.target.tagName)) return;
     ev.preventDefault();
     const d = el.dataset, move = (i, j) => { if (j >= 0 && j < sel.plan.length) [sel.plan[i], sel.plan[j]] = [sel.plan[j], sel.plan[i]]; };
@@ -4900,6 +5104,7 @@ var GW_BLEED = (function () {
     } else if (d.up) move(+d.up, +d.up - 1);
     else if (d.dn) move(+d.dn, +d.dn + 1);
     else if (d.del) sel.plan.splice(+d.del, 1);
+    else if (d.gun) { const [i, k] = d.gun.split(':'), p = sel.plan[i], g = p && vars(p)[k]; if (g) sel.plan[i] = withGun(p, g); }
     else if (d.sort) { ui.sort = d.sort; jset(UI, ui); }
     else if (d.own) { const i = sel.who.indexOf(d.own); if (i < 0) sel.who.push(d.own); else sel.who.splice(i, 1); }
     else if (d.foe) sel.tgt = sel.tgt === d.foe ? '' : d.foe;
@@ -4907,8 +5112,10 @@ var GW_BLEED = (function () {
     else if (d.act === 'clear') { sel.who = []; sel.tgt = ''; sel.gunSk = sel.comSk = ''; }
     else if (d.act === 'chat') { toChat(orderText()); sel.who = []; sel.tgt = ''; sel.gunSk = sel.comSk = ''; }
     else if (d.act === 'best') sel.plan = bestOrder(sel.plan);
+    else if (d.act === 'guns') sel.plan = bestGuns(sel.plan);
+    else if (d.act === 'roster') { window.gwOpenSettings('gws-roster'); return; }
     else if (d.act === 'noplan') sel.plan = [];
-    else if (d.act === 'enter') { const f = field(); if (f && norm(f.value).startsWith(PFX)) f.value = ''; toChat(sel.plan.filter((p) => !p.foe).map((p) => nick(p.name)).join(' ') + ' вход'); }
+    else if (d.act === 'enter') { const f = field(); if (f && norm(f.value).startsWith(PFX)) f.value = ''; toChat(enterText()); }
     else if (d.act === 'addour' || d.act === 'addfoe') {
       const n = norm((root.querySelector('[data-new]') || {}).value);
       if (n) { const x = T.cand.find((c) => key(c.name) === key(n)); addPlan(x ? x.id : 'n' + key(n), x ? x.name : n, d.act === 'addfoe'); }
@@ -4921,6 +5128,7 @@ var GW_BLEED = (function () {
     if (i < 0 || !sel.plan[i]) return;
     const v = ev.target.value.trim();
     if (d.g !== undefined && v === '') return;
+    delete sel.plan[i].w; delete sel.plan[i].far;                                 // дальность вписали руками
     sel.plan[i].r = v === '' ? null : Math.max(0, Math.min(99, +v || 0));
     saveSel();
     render(true);
@@ -4929,6 +5137,9 @@ var GW_BLEED = (function () {
   root.addEventListener('focusout', () => setTimeout(() => { if (pending) render(); }, 0));
 
   render();
+  window.addEventListener('gw-roster', () => render(true));
+  window.addEventListener('storage', (e) => { if (e.key === GW_ROSTER.SEEN || e.key === GW_ROSTER.KEY) render(); });   // открыли страницу персонажа в другой вкладке
+  window.addEventListener('pageshow', (e) => { if (e.persisted) render(); });
   gwOnDom(() => render(), 200);
 })();
 
@@ -5199,6 +5410,7 @@ var GW_BLEED = (function () {
   // теми же функциями, что и при переносе; настройки — по каждому ключу побеждает последнее изменение;
   // работа — у кого запись свежее. К игре ни одного запроса, только к api.github.com. В самом бою не работает.
   // Хранится в localStorage gw_cloud; в обычный перенос настроек ключ не попадает.
+  const CKEYS = KEYS.concat(GW_ROSTER.KEY);               // состав для замен — только между своими устройствами
   const CLOUD = 'gw_cloud', JOB = 'gw_job', API = 'https://api.github.com';
   const CNAME = 'GWars: набор улучшений — синхронизация';
   const cget = () => { const c = jget(CLOUD, null); return c && c.tok ? c : null; };
@@ -5229,14 +5441,14 @@ var GW_BLEED = (function () {
   // Отмечаем, какие настройки изменились на этом устройстве с прошлого раза и когда
   function touch(c) {
     c.kh = c.kh || {}; c.kt = c.kt || {};
-    for (const k of KEYS) {
+    for (const k of CKEYS) {
       const v = localStorage.getItem(k), h = v == null ? '' : gwHash(v);
       if (h !== (c.kh[k] || '')) { c.kh[k] = h; c.kt[k] = Date.now(); }
     }
   }
   function packCloud(c) {
     const keys = {};
-    for (const k of KEYS) if (c.kt[k]) keys[k] = [localStorage.getItem(k), c.kt[k]];
+    for (const k of CKEYS) if (c.kt[k]) keys[k] = [localStorage.getItem(k), c.kt[k]];
     const out = { v: 1, keys };
     const st = packStats(jget(STATS, null)); if (st) out.st = st;
     out.h = packHist();
@@ -5254,7 +5466,7 @@ var GW_BLEED = (function () {
   // Файл другого устройства → сюда
   function mergeCloud(c, d) {
     if (!d || d.v !== 1) return;
-    for (const k of KEYS) {
+    for (const k of CKEYS) {
       const x = (d.keys || {})[k];
       if (!x || !(x[1] > (c.kt[k] || 0))) continue;
       if (typeof x[0] === 'string') localStorage.setItem(k, x[0]); else localStorage.removeItem(k);
@@ -5312,7 +5524,7 @@ var GW_BLEED = (function () {
         mergeCloud(c, d);
         devs++;
       }
-      for (const k of KEYS) if (!c.kt[k] && localStorage.getItem(k) != null) c.kt[k] = 1;
+      for (const k of CKEYS) if (!c.kt[k] && localStorage.getItem(k) != null) c.kt[k] = 1;
       const text = packCloud(c), h = gwHash(text), had = g.files && g.files[mine];
       cset(tok, { gist: id, kh: c.kh, kt: c.kt, joined: 1, devs });
       if (!had || gwHash(had.content || '') !== h) await api(tok, 'PATCH', '/gists/' + id, { files: { [mine]: { content: text } } });
@@ -5327,7 +5539,7 @@ var GW_BLEED = (function () {
   function touchFirst(c) {
     if (c.joined) { touch(c); return; }
     c.kh = {}; c.kt = {};
-    for (const k of KEYS) { const v = localStorage.getItem(k); if (v != null) c.kh[k] = gwHash(v); }
+    for (const k of CKEYS) { const v = localStorage.getItem(k); if (v != null) c.kh[k] = gwHash(v); }
   }
   // Раз в 3 минуты, а если здесь что-то изменилось — не чаще раза в 45 секунд. Пока открыта панель — только по кнопке
   function autoSync() {
@@ -5450,12 +5662,31 @@ var GW_BLEED = (function () {
     '#gws summary{cursor:pointer;font-weight:bold;padding:4px 0}#gws details{font-size:11px;margin-bottom:4px}#gws ol{margin:2px 0 6px;padding-left:20px}#gws li{margin:3px 0}' +
     '#gws .msg{font-size:11px;margin-top:4px}#gws button{font-size:12px}#gws .m{opacity:.7;font-size:11px}';
 
+  // Состав для замен: поле видно только при включённом режиме координатора
+  function rosterBox() {
+    const out = E('div', { className: 'msg' }), seen = E('div', { className: 'msg' });
+    const show = () => {
+      const { by, bad } = GW_ROSTER.get(), l = Object.values(by);
+      out.textContent = l.length || bad.length ? 'Бойцов: ' + l.length + ', вариантов: ' + l.reduce((n, x) => n + x.v.length, 0) + '.' : '';
+      out.append(...bad.slice(0, 8).map((x) => E('div', { style: 'color:#cc0000' }, x)), bad.length > 8 ? 'И ещё ошибок: ' + (bad.length - 8) : '');
+      seen.replaceChildren(...l.map((x) => E('div', null, E('b', null, x.name), ': ' + x.v.map((g) => (/^дальность/.test(g.n) || g.n.endsWith(' ' + g.r) ? g.n : g.n + ' — ' + g.r)).join(', '))));
+      det.style.display = l.length ? '' : 'none';
+    };
+    const inp = E('textarea', { value: GW_ROSTER.text(), style: 'height:120px;font:12px monospace', spellcheck: false, placeholder: 'ник1 Outrider [D+], Mk6 [SBD]\nник2 автомат 43, гранатомёт 36\nник3 ПР-23 А44, 0',
+      oninput: () => { GW_ROSTER.set(inp.value); show(); } });
+    const det = E('details', null, E('summary', null, 'Как понял список'), seen);
+    show();
+    return E('div', { id: 'gws-roster' }, E('div', { className: 's' }, 'Координатору: состав для замен'),
+      E('div', { className: 'm' }, 'Строка на бойца: ник, потом оружие через запятую. Оружие — название или его часть, тип с дальностью или просто дальность; 0 — войти, чтобы сдвинуть центр. ' +
+        'Можно вставить столбцы из таблицы. Сохраняется сразу. В файл и строку переноса не попадает: чтобы передать состав, скопируй текст из поля.'), inp, out, det);
+  }
+
   function close() {
     if (!panel) return;
     panel.remove(); bg.remove(); panel = bg = note = null;
     if (location.hash === '#gw-settings') try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
   }
-  function open() {
+  function open(at) {
     if (panel) return;
     if (!cssEl) { cssEl = E('style'); cssEl.textContent = CSS; (document.head || document.documentElement).appendChild(cssEl); }
     const ver = (typeof GM_info !== 'undefined' && GM_info.script) ? ' ' + GM_info.script.version : '';
@@ -5480,7 +5711,9 @@ var GW_BLEED = (function () {
         fileInp.value = '';
       } });
     let resetArmed = 0;
-    fields = [];
+    const roster = rosterBox(), showRoster = () => { roster.style.display = cur.settings.dcCoord ? '' : 'none'; };
+    showRoster();
+    fields = [showRoster];
 
     panel = E('div', { id: 'gws' },
       E('div', { className: 'h' }, 'Настройки скрипта' + ver, E('span', { className: 'x', title: 'Закрыть', onclick: close }, '✕')),
@@ -5490,7 +5723,7 @@ var GW_BLEED = (function () {
         E('div', { className: 'g' }, title),
         list.map(([k, text]) => {
           const inp = E('input', { type: 'checkbox', checked: !!cur.settings[k],
-            onchange: (e) => { cur.settings[k] = e.target.checked; savePrefs(); } });
+            onchange: (e) => { cur.settings[k] = e.target.checked; savePrefs(); showRoster(); } });
           fields.push(() => { inp.checked = !!cur.settings[k]; });
           return E('label', { className: 'c' }, inp, E('span', null, text));
         }),
@@ -5514,6 +5747,8 @@ var GW_BLEED = (function () {
         fields.push(() => { inp.value = type === 'list' ? (cur.config[k] || []).join(', ') : cur.config[k]; });
         return E('div', { className: 'r' }, E('span', null, text), inp);
       }),
+
+      roster,
 
       E('div', { className: 's' }, 'Облако (по желанию)'),
       cloudBox(),
@@ -5561,6 +5796,8 @@ var GW_BLEED = (function () {
     );
     bg = E('div', { id: 'gws-bg', onclick: close });
     document.documentElement.append(bg, panel);   // вне body — переживает перерисовку страницы
+    const to = typeof at === 'string' && document.getElementById(at);
+    if (to && to.scrollIntoView) { to.scrollIntoView({ block: 'center' }); }
   }
   window.gwOpenSettings = open;
 
