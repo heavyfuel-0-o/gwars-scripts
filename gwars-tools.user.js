@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      4.58
+// @version      4.59
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -168,8 +168,54 @@ var GW_ME = (function () {
       if (!localStorage.getItem('gw_ofights_' + st.id)) localStorage.setItem('gw_ofights_' + st.id, old);
       localStorage.removeItem('gw_ofights');
     }
+    // До 4.59 и статистика операций была общей. Если подключено облако, она — персонажа из облака
+    const ops = st.id && localStorage.getItem('gw_ops_stats_v1');
+    if (ops) {
+      const to = 'gw_ops_stats_v1_' + ((JSON.parse(localStorage.getItem('gw_cloud') || 'null') || {}).me || st.id);
+      if (!localStorage.getItem(to)) localStorage.setItem(to, ops);
+      localStorage.removeItem('gw_ops_stats_v1');
+    }
   } catch (e) {}
   return { id: st.id || 0, nick: st.nick || '', npc: st.npc || [] };
+})();
+
+// ======================================================================
+// Операции: история итогов по дням (без срока)
+// ======================================================================
+// Подробная статистика (gw_ops_stats_v1_<ID>) хранит неделю, а итоги каждого дня складываются сюда и не удаляются:
+// {r: {день: [AP, опыт, опыт операций, Гб]}, s: {день: [AP, эк. опыт, Гб]}}, r — рейды, s — трофеи.
+// Итоги дня только растут, поэтому при объединении (копии, облако, другое устройство) берём большее значение.
+var GW_OPS = (function () {
+  'use strict';
+  const me = GW_ME.id ? '_' + GW_ME.id : '';
+  const STATS = 'gw_ops_stats_v1' + me, HIST = 'gw_ops_hist' + me;
+  const F = { r: ['ap', 'xp', 'oxp', 'gb'], s: ['ap', 'exp', 'gb'] };
+  function hist() {
+    let h = null;
+    try { h = JSON.parse(localStorage.getItem(HIST)); } catch (e) {}
+    h = h && typeof h === 'object' ? h : {};
+    h.r = h.r || {}; h.s = h.s || {};
+    return h;
+  }
+  function merge(inc) {
+    const h = hist();
+    let ch = false;
+    for (const kind of ['r', 's']) for (const day in (inc && inc[kind]) || {}) {
+      const v = inc[kind][day];
+      if (!/^\d{4}-\d\d-\d\d$/.test(day) || !Array.isArray(v)) continue;
+      const was = h[kind][day] || [], now = F[kind].map((f, i) => Math.max(+was[i] || 0, +v[i] || 0));
+      if (now.some((x) => x > 0) && now.join() !== was.join()) { h[kind][day] = now; ch = true; }
+    }
+    if (ch) try { localStorage.setItem(HIST, JSON.stringify(h)); } catch (e) {}
+    return ch;
+  }
+  // Итоги дней из подробной статистики → в историю
+  function absorb(st) {
+    if (!st) return false;
+    const pick = (days, kind) => { const o = {}; for (const d in days || {}) o[d] = F[kind].map((f) => days[d][f] || 0); return o; };
+    return merge({ r: pick(st.days, 'r'), s: pick(st.sdays, 's') });
+  }
+  return { STATS, HIST, F, hist, merge, absorb };
 })();
 
 // ======================================================================
@@ -493,7 +539,8 @@ var gwOnDom = (function () {
   const FACT_LABELS = { 'Требуется HP': 'HP', 'Рекомендации': 'рек.' };
   const ARCH_KEY = 'gw_ops_arch_open';
   const AUTO_ITEM_BELOW = GW_CONFIG.autoItemBelow; // ставить «использовать предмет», если шанс налёта ниже этого %
-  const STORE_KEY = 'gw_ops_stats_v1';
+  const STORE_KEY = GW_OPS.STATS;
+  const HUI_KEY = 'gw_ops_hist_ui';   // история: открыта ли, период, группировка, показатель
   const AVG_KEY = 'gw_ops_avg';   // строка «7 дней»: сумма или среднее в день
   const SALV_RE = /Выручка от продажи|Экономический опыт/; // запись архива поиска трофеев
   // Какая это страница: поиск трофеев, складские рейды или общий список операций
@@ -574,6 +621,7 @@ var gwOnDom = (function () {
     return s;
   }
   function prune(s) {
+    GW_OPS.absorb(s);               // итоги дня остаются в истории, удаляются только подробности
     const oldest = shiftDay(todayKey(), -(KEEP_DAYS - 1));
     for (const k of Object.keys(s.days)) if (k < oldest) delete s.days[k];
     for (const k of Object.keys(s.sdays || {})) if (k < oldest) delete s.sdays[k];
@@ -705,6 +753,24 @@ var gwOnDom = (function () {
     .opnight table.gwstat { background:#101010; border-color:#393939; }
     table.gwstat .gwavg { cursor:pointer; border-bottom:1px dashed; }
     table.gwstat td.gwsep { padding:0; height:3px; background:#fff; }
+    table.gwstat .gwhist { cursor:pointer; border-bottom:1px dashed; }
+    .gwhbox { margin:-5px 0 5px; border-bottom:1px solid #6ca464; font-size:8pt; color:#336633; }
+    .gwhbar { display:flex; flex-wrap:wrap; align-items:center; gap:3px; padding:4px 2px; }
+    .gwhbar i { flex:1 1 0; }
+    .gwhbar span, .gwhbar b { white-space:nowrap; }
+    .gwhc { cursor:pointer; padding:3px 6px; border-radius:3px; background:#e0ffe0; user-select:none; -webkit-user-select:none; }
+    .gwhc.on { background:#b5dfb5; font-weight:bold; }
+    .gwhc.off { opacity:.35; pointer-events:none; }
+    .gwhbar input { font-size:8pt; padding:1px 2px; max-width:115px; }
+    .gwhlist { max-height:330px; overflow:auto; }
+    .gwhlist table.gwstat { margin:0; border:0; }
+    .gwhlist th { position:sticky; top:0; cursor:pointer; user-select:none; -webkit-user-select:none; }
+    .gwhlist tr.gwhsum td { background:#d6f3d6; font-weight:bold; }
+    .gwhlist td.gwl.go { cursor:pointer; text-decoration:underline dotted; }
+    .opnight .gwhbox { color:#8a8a8a; border-color:#393939; }
+    .opnight .gwhc { background:#1a1a1a; }
+    .opnight .gwhc.on { background:#333; }
+    .opnight .gwhlist tr.gwhsum td { background:#262626; }
 
     /* компактные карточки */
     .gwc .oppanel { margin-top:5px; }
@@ -743,7 +809,10 @@ var gwOnDom = (function () {
 
   const box = document.createElement('table');
   box.className = 'gwstat';
-  if (GW_SETTINGS.opsStats) bar.parentNode.insertBefore(box, bar.nextSibling);
+  const hbox = document.createElement('div');   // история — под табличкой, по умолчанию свёрнута
+  hbox.className = 'gwhbox';
+  hbox.style.display = 'none';
+  if (GW_SETTINGS.opsStats) { bar.parentNode.insertBefore(box, bar.nextSibling); box.after(hbox); }
 
   function fmt(n) { return n ? Math.round(n).toLocaleString('ru-RU') : '—'; }
 
@@ -753,6 +822,10 @@ var gwOnDom = (function () {
   };
   let avg = false;
   try { avg = localStorage.getItem(AVG_KEY) === '1'; } catch (e) {}
+
+  const SEP = '<tr><td class=gwsep colspan=5></td></tr>';
+  const ui = { open: '', per: 'month', grp: '', mode: '', sort: 0, old: false, from: '', to: '', at: '' };
+  try { Object.assign(ui, JSON.parse(localStorage.getItem(HUI_KEY)) || {}); } catch (e) {}
 
   function tableHtml(s, kind) {
     const T = TABLES[kind];
@@ -764,7 +837,7 @@ var gwOnDom = (function () {
     const first = Object.keys(days).sort()[0] || t;
     const n = Math.max(1, week.filter(k => k >= first).length);
     const rows = [['Сегодня', [t], 1], ['Вчера', [shiftDay(t, -1)], 1], [null, week, avg ? n : 1]];
-    let html = `<tr><th class=gwl>${T.name}</th>` + T.cols.map(c => `<th>${c[1]}</th>`).join('') + '</tr>';
+    let html = `<tr><th class=gwl><span class=gwhist data-kind=${kind} title="История: любой период">${T.name} ${ui.open === kind ? '▴' : '▾'}</span></th>` + T.cols.map(c => `<th>${c[1]}</th>`).join('') + '</tr>';
     for (const [label, keys, div] of rows) {
       const sum = {};
       for (const [f] of T.cols) sum[f] = 0;
@@ -778,11 +851,134 @@ var gwOnDom = (function () {
   function render() {
     const s = load();
     const kinds = PAGE === 'both' ? ['raid', 'salv'] : [PAGE];
-    box.innerHTML = kinds.map(k => tableHtml(s, k)).join('<tr><td class=gwsep colspan=5></td></tr>');
+    GW_OPS.absorb(s);
+    if (ui.open && !kinds.includes(ui.open)) { hbox.style.display = 'none'; box.innerHTML = kinds.map(k => tableHtml(s, k)).join(SEP); return; }
+    box.innerHTML = kinds.map(k => tableHtml(s, k)).join(SEP);
+    renderHist();
+  }
+
+  // ---------- история ----------
+  // Заголовок «Рейды ▾» / «Трофеи ▾» раскрывает её, повторное нажатие сворачивает.
+  // Период: неделя / месяц / год со стрелками, всё время или свои даты. Строки: дни, недели или месяцы;
+  // нажатие на неделю или месяц открывает их по дням, на заголовок столбца — сортирует.
+  const MON = ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'];
+  const WD = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
+  const dt = (k) => new Date(k + 'T00:00:00Z');
+  const dm = (k) => k.slice(8) + '.' + k.slice(5, 7);
+  const monday = (k) => shiftDay(k, -((dt(k).getUTCDay() + 6) % 7));
+  const monthEnd = (k) => { const d = dt(k.slice(0, 7) + '-01'); d.setUTCMonth(d.getUTCMonth() + 1); d.setUTCDate(0); return dayKey(d); };
+  const dayDiff = (a, b) => Math.round((dt(b) - dt(a)) / 864e5) + 1;
+  // Границы периода: [с, по, подпись]
+  function range(first) {
+    const t = todayKey(), at = ui.at || t;
+    if (ui.per === 'week') { const a = monday(at), b = shiftDay(a, 6); return [a, b, dm(a) + ' – ' + dm(b) + (a.slice(0, 4) !== t.slice(0, 4) ? '.' + a.slice(2, 4) : '')]; }
+    if (ui.per === 'year') return [at.slice(0, 4) + '-01-01', at.slice(0, 4) + '-12-31', at.slice(0, 4) + ' год'];
+    if (ui.per === 'all') return [first, t, 'с ' + dm(first) + '.' + first.slice(2, 4)];
+    if (ui.per === 'own') { let a = ui.from || first, b = ui.to || t; if (a > b) [a, b] = [b, a]; return [a, b, '']; }
+    return [at.slice(0, 7) + '-01', monthEnd(at), MON[+at.slice(5, 7) - 1] + ' ' + at.slice(0, 4)];
+  }
+  function step(n) {
+    const at = ui.at || todayKey();
+    if (ui.per === 'week') ui.at = shiftDay(at, 7 * n);
+    else {
+      const d = dt(at.slice(0, 7) + '-01');
+      if (ui.per === 'year') d.setUTCFullYear(d.getUTCFullYear() + n); else d.setUTCMonth(d.getUTCMonth() + n);
+      ui.at = dayKey(d);
+    }
+    if (ui.at >= todayKey()) ui.at = '';
+  }
+  function histData() {
+    const kind = ui.open, src = GW_OPS.hist()[kind === 'raid' ? 'r' : 's'], t = todayKey();
+    const all = Object.keys(src).sort(), first = all[0] || t, [a, b, title] = range(first);
+    // «Авто»: неделя, месяц и короткий свой период — по дням, длинные — по месяцам
+    const grp = ui.grp || (dayDiff(a, b) > 62 ? 'month' : 'day');
+    const n = TABLES[kind].cols.length, groups = new Map(), total = { v: Array(n).fill(0) };
+    const span = (x, y) => Math.max(1, dayDiff(x < first ? first : x, y > t ? t : y));   // дни, за которые есть учёт
+    for (const day of all) {
+      if (day < a || day > b) continue;
+      const key = grp === 'month' ? day.slice(0, 7) + '-01' : grp === 'week' ? monday(day) : day;
+      let g = groups.get(key);
+      if (!g) {
+        const end = grp === 'month' ? monthEnd(key) : grp === 'week' ? shiftDay(key, 6) : key;
+        const from = key < a ? a : key, to = end > b ? b : end;
+        g = { key, v: Array(n).fill(0), days: span(from, to),
+          name: grp === 'month' ? MON[+key.slice(5, 7) - 1].slice(0, 3) + ' ' + key.slice(0, 4) : (grp === 'week' ? dm(from) + ' – ' + dm(to) : dm(key) + ' ' + WD[dt(key).getUTCDay()]) + (key.slice(0, 4) < t.slice(0, 4) && ui.per !== 'year' ? ' ' + key.slice(2, 4) + 'г' : '') };
+        groups.set(key, g);
+      }
+      src[day].forEach((x, i) => { g.v[i] += x; total.v[i] += x; });
+    }
+    total.days = span(a, b);
+    // показатель: всего, в среднем за день или на 1 AP
+    const show = (g) => g.v.map((x, i) => (ui.mode === 'day' ? x / g.days : ui.mode === 'ap' && i ? (g.v[0] ? x / g.v[0] : 0) : x));
+    const rows = [...groups.values()].map((g) => Object.assign(g, { s: show(g) }));
+    const c = ui.sort;
+    rows.sort((x, y) => (c > 0 ? y.s[c - 1] - x.s[c - 1] : c < 0 ? x.s[-c - 1] - y.s[-c - 1] : 0) || (ui.old ? 1 : -1) * (x.key < y.key ? -1 : 1));
+    return { a, b, t, first, title, grp, rows, total: show(total) };
+  }
+  const fmt1 = (x) => (x && x < 100 && x % 1 ? x.toLocaleString('ru-RU', { maximumFractionDigits: 1 }) : fmt(x));
+  let lastHist = '';
+  function renderHist() {
+    hbox.style.display = ui.open ? '' : 'none';
+    if (!ui.open) { hbox.textContent = ''; return; }
+    const D = histData(), T = TABLES[ui.open], keep = hbox.querySelector('.gwhlist'), top = keep ? keep.scrollTop : 0;
+    const chip = (k, v, text, cls) => `<span class="gwhc${(ui[k] || '') === v ? ' on' : ''}${cls || ''}" data-k=${k} data-v="${v}">${text}</span>`;
+    const nav = ['week', 'month', 'year'].includes(ui.per);
+    const arrow = (c) => (c > 0 ? ' ↓' : c < 0 ? ' ↑' : '');
+    let h = '<div class=gwhbar>' + [['week', 'Неделя'], ['month', 'Месяц'], ['year', 'Год'], ['all', 'Всё'], ['own', 'Даты']].map(([v, x]) => chip('per', v, x)).join('') + '<i></i>';
+    h += nav ? `<span class="gwhc${D.a <= D.first ? ' off' : ''}" data-go=-1>‹</span><b>${D.title}</b><span class="gwhc${D.b >= D.t ? ' off' : ''}" data-go=1>›</span>`
+      : ui.per === 'own' ? `<span><input type=date data-d=from value="${D.a}" min="${D.first}" max="${D.t}"> – <input type=date data-d=to value="${D.b}" min="${D.first}" max="${D.t}"></span>` : `<b>${D.title}</b>`;
+    h += '</div><div class=gwhbar>' + [['day', 'дни'], ['week', 'недели'], ['month', 'месяцы']].map(([v, x]) =>
+      `<span class="gwhc${D.grp === v ? ' on' : ''}" data-k=grp data-v=${v}>${x}</span>`).join('') +
+      '<i></i>' + chip('mode', '', 'всего') + chip('mode', 'day', 'в день') + chip('mode', 'ap', 'на 1 AP') + '<span class=gwhc data-copy=1 title="Скопировать таблицу для Excel или Google Таблиц">⧉</span></div>';
+    h += `<div class=gwhlist><table class=gwstat><tr><th class=gwl data-c=0>${{ day: 'День', week: 'Неделя', month: 'Месяц' }[D.grp]}${ui.sort ? '' : ui.old ? ' ↑' : ' ↓'}</th>` +
+      T.cols.map((c, i) => `<th data-c=${i + 1}>${c[1]}${Math.abs(ui.sort) === i + 1 ? arrow(ui.sort) : ''}</th>`).join('') + '</tr>';
+    const line = (name, v, cls, key) => `<tr${cls}><td class="gwl${key ? ' go' : ''}"${key ? ' data-open=' + key : ''}>${name}</td>` + v.map((x) => `<td>${fmt1(x)}</td>`).join('') + '</tr>';
+    if (D.rows.length) h += line('Итого', D.total, ' class=gwhsum') + D.rows.map((r) => line(r.name, r.s, '', D.grp === 'day' ? '' : r.key)).join('');
+    else h += `<tr><td class=gwl colspan=${T.cols.length + 1}>За этот период записей нет</td></tr>`;
+    h += '</table></div>';
+    if (h === lastHist && hbox.firstChild) return;           // не изменилось — не трогаем (например, выбирают дату)
+    lastHist = h;
+    hbox.innerHTML = h;
+    hbox.querySelector('.gwhlist').scrollTop = top;
+  }
+  function uiSave() {
+    try { localStorage.setItem(HUI_KEY, JSON.stringify({ open: ui.open, per: ui.per, grp: ui.grp, mode: ui.mode, sort: ui.sort, old: ui.old, from: ui.from, to: ui.to })); } catch (e) {}
+  }
+  hbox.addEventListener('click', (e) => {
+    const x = e.target.closest && e.target.closest('[data-k],[data-go],[data-c],[data-open],[data-copy]');
+    if (!x) return;
+    const d = x.dataset;
+    if (d.copy) { copyHist(x); return; }
+    if (d.k === 'per') { ui.per = d.v; ui.at = ''; ui.grp = ''; }
+    else if (d.k === 'grp') ui.grp = d.v;
+    else if (d.k === 'mode') ui.mode = d.v;
+    else if (d.go) step(+d.go);
+    else if (d.c === '0') { if (ui.sort) ui.sort = 0; else ui.old = !ui.old; }
+    else if (d.c) ui.sort = ui.sort === +d.c ? -d.c : +d.c;                      // больше сверху → меньше сверху
+    else if (d.open) { ui.per = histData().grp; ui.at = d.open; ui.grp = 'day'; ui.sort = 0; }
+    uiSave();
+    renderHist();
+  });
+  hbox.addEventListener('change', (e) => {
+    const k = e.target.dataset && e.target.dataset.d;
+    if (!k || (e.target.value && !/^\d{4}-\d\d-\d\d$/.test(e.target.value))) return;
+    ui[k] = e.target.value;
+    ui.grp = '';
+    uiSave();
+    renderHist();
+  });
+  // Таблица, как показана, — в буфер: столбцы через табуляцию, числа без пробелов
+  function copyHist(btn) {
+    const D = histData(), num1 = (x) => String(Math.round(x * 10) / 10).replace('.', ',');
+    const text = [['', ...TABLES[ui.open].cols.map((c) => c[1])], ...D.rows.map((r) => [D.grp === 'day' ? r.key.split('-').reverse().join('.') : r.name, ...r.s.map(num1)]), ['Итого', ...D.total.map(num1)]].map((r) => r.join('\t')).join('\n');
+    const done = (t) => { btn.textContent = t; setTimeout(() => { btn.textContent = '⧉'; }, 1200); };
+    try { navigator.clipboard.writeText(text).then(() => done('✓'), () => done('✗')); } catch (e) { done('✗'); }
   }
 
   // Переключатель «сумма за 7 дней / среднее в день» — общий для обеих таблиц
   box.addEventListener('click', (e) => {
+    const hs = e.target.closest && e.target.closest('.gwhist');
+    if (hs) { ui.open = ui.open === hs.dataset.kind ? '' : hs.dataset.kind; ui.at = ''; ui.sort = 0; uiSave(); render(); return; }
     if (!e.target.closest || !e.target.closest('.gwavg')) return;
     avg = !avg;
     try { localStorage.setItem(AVG_KEY, avg ? '1' : '0'); } catch (e2) {}
@@ -4000,7 +4196,7 @@ var GW_WRANGE = (function () {
   'use strict';
   let panel = null, bg = null, note = null, cssEl = null;
   const PREFS = 'gw_prefs';
-  const STATS = 'gw_ops_stats_v1';
+  const STATS = GW_OPS.STATS;
   // Что переносится вместе с настройками (данные отдельных боёв и метки устройства — нет)
   const KEYS = ['gw_prefs', 'gw_outland', 'gw_ops_fams', 'gw_ops_avg', 'gw_ops_arch_open', 'gw_items_island',
     'gw_realty_show_all', 'gw_realty_island', 'gw_realty_stars_all', 'gw_chat_noscroll', 'gw_item_codes', 'gw_shop_fav'];
@@ -4152,11 +4348,13 @@ var GW_WRANGE = (function () {
     if (added) localStorage.setItem(key, JSON.stringify(s));
     return added;
   }
+  // История операций: заодно дописываем в неё последние дни, если страницу операций ещё не открывали
+  function packHist() { GW_OPS.absorb(jget(STATS, null)); return GW_OPS.hist(); }
   function packAll(withStats) {
     const keys = {};
     for (const k of KEYS) { try { const v = localStorage.getItem(k); if (v != null) keys[k] = v; } catch (e) {} }
     const out = { v: 2, keys };
-    if (withStats) { const st = packStats(jget(STATS, null)); if (st) out.st = st; const f = packFights(); if (f) out.ofc = f; }
+    if (withStats) { const st = packStats(jget(STATS, null)); if (st) out.st = st; const f = packFights(); if (f) out.ofc = f; out.h = packHist(); }
     return out;
   }
   // Объединение: записи архива — по отпечаткам (каждая один раз), AP — по устройствам
@@ -4195,8 +4393,10 @@ var GW_WRANGE = (function () {
     if (data.st) {
       const r = mergeStats(jget(STATS, null), data.st);
       localStorage.setItem(STATS, JSON.stringify(r.s));
+      GW_OPS.absorb(r.s);
       stats = ', статистика объединена (новых записей архива: ' + r.added + ')';
     }
+    if (data.h) GW_OPS.merge(data.h);
     const fights = data.ofc || (data.of ? { [GW_ME.id || '']: data.of } : null);      // of — формат версий 4.50–4.56
     if (fights) {
       let k = -1;
@@ -4231,7 +4431,8 @@ var GW_WRANGE = (function () {
     if (m[1] === '2') return obj;
     // GWT1 (версия 4.13): {ключ: значение}, статистика — полными записями
     const out = { v: 2, keys: obj };
-    if (typeof obj[STATS] === 'string') out.st = packStats(JSON.parse(obj[STATS]));
+    const oldSt = obj['gw_ops_stats_v1'] || obj[STATS];
+    if (typeof oldSt === 'string') out.st = packStats(JSON.parse(oldSt));
     return out;
   }
   async function importText(text) {
@@ -4286,6 +4487,7 @@ var GW_WRANGE = (function () {
     for (const k of KEYS) if (c.kt[k]) keys[k] = [localStorage.getItem(k), c.kt[k]];
     const out = { v: 1, keys };
     const st = packStats(jget(STATS, null)); if (st) out.st = st;
+    out.h = packHist();
     const f = packFights(); if (f) out.ofc = f;
     const j = jget(JOB, null); if (j) out.job = { job: j.job || {}, pay: j.pay || {} };
     return JSON.stringify(out);
@@ -4316,8 +4518,9 @@ var GW_WRANGE = (function () {
       }
       const st = { e: (d.st.e || []).filter((x) => x[1] >= old), dev };
       const loc = jget(STATS, null), was = JSON.stringify(loc), r = mergeStats(loc, st), now = JSON.stringify(r.s);
-      if (now !== was) localStorage.setItem(STATS, now);
+      if (now !== was) { localStorage.setItem(STATS, now); GW_OPS.absorb(r.s); }
     }
+    if (d.h) GW_OPS.merge(d.h);
     for (const id in d.ofc || {}) mergeFights(d.ofc[id], id);
     if (d.job) mergeJob(d.job);
   }
