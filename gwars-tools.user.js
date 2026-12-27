@@ -2,8 +2,8 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      4.60
-// @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата
+// @version      5.0
+// @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата; 11) ярость и режим координатора в бою
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
 // @updateURL    https://raw.githubusercontent.com/heavyfuel-0-o/gwars-scripts/main/gwars-tools.user.js
@@ -39,7 +39,8 @@ var GW_SETTINGS = {
   outlandJob: true, // 24. Работа: строка в Outland (зарплата, конец работы) и список работников на мобильной
   basePutReverse: true, // 23. База синдиката: список «Вы можете положить» в обратном порядке
   baseStoreTop: true, // 22. База синдиката: «Положить / Вернуть» сразу под заголовком «Склад базы»
-  dcCoord: false, // 21. Динамический центр для координатора: куда встанут наши с дальностями из настроек
+  dcCoord: false, // 28. Режим координатора: сводка по командам, сбор приказа, замены (плашки наёмников и «при входе» скрыты)
+  rageMark: true, // 27. Бой: ярость — подсветка бойцов, у которых меньше половины HP
   dynCenter: true, // 21. Синд. бои: динамический центр — кого достанешь при входе на замену
   bunkerNoSynd: true, // 20. Outland: у бункера галочка «позвать синдикат» по умолчанию снята
   npcGear: true, // 19. Шестерёнка-ссылка на настройки своего NPC на его странице
@@ -59,6 +60,9 @@ var GW_CONFIG = {
   myLevel:       67,   // боевой уровень — для подсветки боёв по уровню (не забывай обновлять)
   mercProf:      8,    // уровень профессии наёмника
   coordRanges: 'грены 34 36; пули 38 40; авто 42 44; снипы 42 44; ПП 39 41', // для координатора: группы дальностей
+  sniperDmg: 150,      // для координатора: сколько HP снайпер снимает за ход наверняка
+  coordTarget: 'номер', // для координатора: как писать цель в приказе
+  coordPrefix: '!*',   // для координатора: с чего начинается приказ в чате
   weaponRange: 0,      // дальность своего оружия вручную (0 — определять самому)
   // скорость зарядки навигатора, единиц в минуту: до 8 января 2027 00:00 (по Москве) — 13.5 (+50%), потом снова 9
   navRate: Date.now() < Date.UTC(2027, 0, 7, 21) ? 13.5 : 9,
@@ -1399,8 +1403,11 @@ var GW_WRANGE = (function () {
   Object.keys(BASE).forEach((k) => { baseKey[norm(k).toLowerCase()] = BASE[k]; });
   const bare = (name) => norm(name).replace(/\s*\[[^\]]*\]/g, '').trim().toLowerCase();
   const kind = (name) => (PISTOL.has(bare(name)) ? 'pistol' : GOV.has(bare(name)) ? 'gov' : '');
+  // Подарочная ПР-23: дальность — число в названии («ПР-23 [А42+]» → 42)
+  const gift = (n) => +(/^ПР-23\s*\[\D*(\d{2})/.exec(n) || [])[1] || 0;
   function calc(name) {                               // «AR-62 Vanguard [LY][D+D]» → 40 + 2 + 2
     const n = norm(name);
+    if (gift(n)) return gift(n);
     const b = baseKey[n.replace(/\s*\[[^\]]*\]/g, '').trim().toLowerCase()];
     if (!b) return 0;
     let r = b;
@@ -1464,6 +1471,7 @@ var GW_WRANGE = (function () {
 
   return {
     calc, kind,
+    known: (name) => !!gift(norm(name)) || bare(name) in baseKey,
     // { r: дальность (меньшая из рук), names, missing: [оружие без известной дальности] }
     get() {
       const names = s.cur || [];
@@ -1476,13 +1484,168 @@ var GW_WRANGE = (function () {
 })();
 
 // ======================================================================
+// 27. Бой: бойцы на странице (общий разбор) и подсветка ярости
+// ======================================================================
+// GW_BT читает карточки бойцов своего боя (b.php) и наблюдения (warlog.php), ПК и мобильных.
+var GW_BT = (function () {
+  'use strict';
+  const FIGHT = /^\/b0\/b\.php/.test(location.pathname), WATCH = /^\/warlog\.php/.test(location.pathname);
+  const HEAD = 'a[id^="userheader"]';
+  const norm = (t) => (t || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  const GREN = /^(EMP-|ОР-|HG-|РГ|РКГ|MDN|M67$|M34 Ph|M14 Thermite|Frag |Mk-\d Frag|Граната)| HG$/;
+  const first = (...ids) => ids.map((x) => document.getElementById(x)).find((el) => el && el.querySelector(HEAD)) || null;
+
+  function column(title) {                              // ПК, свой бой: колонка под заголовком «Друзья» / «Враги»
+    for (const b of document.querySelectorAll('td b')) {
+      if (norm(b.textContent) !== title) continue;
+      const td = b.closest('td'), next = td.parentNode.nextElementSibling;
+      const col = next && next.cells && next.cells[td.cellIndex];
+      if (col && col.querySelector(HEAD)) return col;
+    }
+    return null;
+  }
+  const boxes = () => (FIGHT
+    ? [first('friends_list_div') || column('Друзья'), first('enemies_list_div') || column('Враги')]
+    : [first('left_list_div', 'left_users_block0'), first('right_list_div', 'right_users_block0')]);
+  function cardOf(a, box) {                             // самый большой блок, где этот боец один
+    let el = a;
+    while (el.parentNode !== box && el.parentNode !== document.body && el.parentNode.querySelectorAll(HEAD).length === 1) el = el.parentNode;
+    return el;
+  }
+  const cards = (box) => (box ? [...box.querySelectorAll(HEAD)].map((a) => [a, cardOf(a, box)]) : []);
+
+  function read(a, el) {
+    const val = (icon) => {
+      const img = el.querySelector('img[src*="battleicons/' + icon + '.svg"]'), td = img && img.closest('td');
+      return td && td.nextElementSibling ? norm(td.nextElementSibling.textContent) : '';
+    };
+    const hp = /HP:\s*(\d+)\s*\/\s*(\d+)/.exec(norm(el.textContent)) || [];
+    const ps = /([–—−-])?\s*(\d+)/.exec(val('distance'));
+    const arm = ['head', 'body', 'legs'].map((x) => +(/\+\s*(\d+)%/.exec(val('armour_' + x)) || [])[1]).filter((x) => x >= 0);
+    const tag = el.querySelector('.battletags');
+    const dmg = /^([\d,]+)(?:\+([\d,]+))?/.exec(val('skull').replace(/\s/g, '')) || [];
+    let gren = '';
+    const guns = [];
+    for (const x of el.querySelectorAll('a[href*="item.php"]')) {
+      const n = norm(x.textContent), tr = x.closest('tr');
+      if (GREN.test(n) || (tr && tr.querySelector('img[src*="skill_combat_grenade"]'))) gren = gren || n;
+      else if (GW_WRANGE.known(n)) guns.push({ n, r: GW_WRANGE.calc(n) });
+    }
+    let type = '';
+    for (const img of el.querySelectorAll('img[src*="skill_combat_"]')) {
+      if (/grenade/.test(img.getAttribute('src')) || /владения/.test(img.getAttribute('title') || '')) continue;
+      type = (/skill_combat_(\w+)/.exec(img.getAttribute('src')) || [])[1] || '';
+      break;
+    }
+    const rs = guns.map((g) => g.r);
+    return {
+      id: a.id.replace('userheader', ''), name: norm((a.querySelector('b') || a).textContent), a, el,
+      num: tag ? parseInt(tag.textContent, 10) || 0 : 0,
+      hp: +hp[1] || 0, max: +hp[2] || 0,
+      pos: ps ? (ps[1] ? -ps[2] : +ps[2]) : null,
+      vis: +(/\d+/.exec(val('glasses')) || [0])[0], bonus: +(/-?\d+/.exec(val('bullet')) || [0])[0],
+      arm: arm.length ? Math.round(arm.reduce((x, y) => x + y, 0) / arm.length) : 0,
+      dmg: +(dmg[1] || '0').replace(/,/g, ''), last: +(dmg[2] || '0').replace(/,/g, ''),
+      gren, guns, type,
+      reach: rs.length ? Math.max(...rs) : null,         // докуда достаёт
+      enter: rs.length ? Math.min(...rs) : null,         // от какой дальности встаёт при входе
+    };
+  }
+  // [наши или левые, враги или правые]; red / blue — по местам на поле (красные слева)
+  // В своём бою «Расстояние» считается от тебя, враги всегда с плюсом. Если твоя команда на схеме справа,
+  // поле перевёрнуто — меняем знак, чтобы красные были слева, как в наблюдении.
+  function teams() {
+    const t = boxes().map((box) => { const seen = {}; return cards(box).map(([a, el]) => read(a, el)).filter((f) => !seen[f.id] && (seen[f.id] = 1)); });
+    if (FIGHT) {
+      const m = mapRows(), col = {};
+      if (m) [...m.body.cells].forEach((td, j) => td.querySelectorAll('img[title]').forEach((i) => { col[norm(i.getAttribute('title'))] = j; }));
+      const mid = (l) => { const x = l.map((f) => col[f.name]).filter((v) => v !== undefined); return x.length ? x.reduce((a, b) => a + b, 0) / x.length : null; };
+      const a = mid(t[0]), b = mid(t[1]);
+      t.flip = a !== null && b !== null && a > b;
+      if (t.flip) for (const f of t[0].concat(t[1])) if (f.pos) f.pos = -f.pos;
+    }
+    return t;
+  }
+  // Схема боя: строка с фигурками и нижняя строка с расстояниями до центра
+  function mapRows() {
+    const t = document.querySelector('div[data-comment="basic_tactical"] table'), rows = t ? [...t.rows] : [];
+    const body = rows.find((r) => r.querySelector('img[title]')), bottom = rows.slice().reverse().find((r) => r.querySelector('img[src*="dc_point"]'));
+    return body ? { body, bottom } : null;
+  }
+  function mapCenter(all) {
+    const m = mapRows();
+    if (!m || !m.bottom) return null;
+    const cells = [...m.bottom.cells], di = cells.findIndex((td) => td.querySelector('img[src*="dc_point"]')), pos = {};
+    all.forEach((f) => { if (f.pos !== null) pos[f.name] = f.pos; });
+    for (let j = 0; j < m.body.cells.length; j++) {
+      const img = j !== di && cells[j] && m.body.cells[j].querySelector('img[title]');
+      const p = img ? pos[norm(img.getAttribute('title'))] : undefined, d = img ? parseInt(cells[j].textContent, 10) : NaN;
+      if (p !== undefined && !isNaN(d)) return j < di ? p + d : p - d;
+    }
+    return null;
+  }
+  // Динамический центр: середина между ближайшими друг к другу бойцами; половинка — от нуля (0,5 → 1; −8,5 → −9).
+  // В своём бою места отсчитываются от тебя, где настоящий ноль — неизвестно: куда уходит половинка, передают в up.
+  function center(red, blue, up) {
+    const p = (l) => l.map((f) => f.pos).filter((x) => x !== null);
+    const r = p(red), b = p(blue);
+    if (!r.length || !b.length) return null;
+    const h = (Math.max(...r) + Math.min(...b)) / 2;
+    return up === undefined ? (h < 0 ? -Math.ceil(-h) : Math.ceil(h)) : up ? Math.ceil(h) : Math.floor(h);
+  }
+  // Место входа: центр ± половина дальности, половинка — вправо (−5,5 → −5; 22,5 → 23). Сверено на 24 входах, 27.12.2026
+  const spot = (c, side, r) => Math.floor(c + (side === 'red' ? -r : r) / 2 + 0.5);
+  return { FIGHT, WATCH, norm, boxes, cards, read, teams, center, mapCenter, spot };
+})();
+
+// Ярость: у бойца меньше половины HP — получает бонус к урону. Огонёк у ника, оранжевая полоса слева;
+// в своём бою — ещё и в списке выбора цели, на схеме боя — огонёк над фигуркой.
+(function () {
+  'use strict';
+  if (!GW_SETTINGS.rageMark || !(GW_BT.FIGHT || GW_BT.WATCH)) return;
+  const css = document.createElement('style');
+  css.textContent = '.gwrage{box-shadow:inset 4px 0 0 #ff8c00;background-image:linear-gradient(90deg,rgba(255,140,0,.28),rgba(255,140,0,0) 75%)!important}' +
+    '.gwragef{margin-left:3px;font-size:9pt;cursor:default}.gwragem{position:absolute;right:-2px;top:-3px;font-size:7px;line-height:1}';
+  document.head.appendChild(css);
+  const TIP = 'Ярость: HP меньше половины, урон увеличен';
+  const flame = (host, on, cls, before) => {
+    const old = host && host.querySelector(':scope > .' + cls);
+    if (!host || !!old === !!on) return;
+    if (!on) { old.remove(); return; }
+    const s = document.createElement('span');
+    s.className = cls; s.title = TIP; s.textContent = '🔥';
+    host.insertBefore(s, before || null);
+  };
+  function paint() {
+    const rage = {}, names = {};
+    for (const box of GW_BT.boxes()) for (const [a, el] of GW_BT.cards(box)) {
+      const m = /HP:\s*(\d+)\s*\/\s*(\d+)/.exec(el.textContent);
+      const on = !!m && +m[1] > 0 && +m[1] * 2 < +m[2];
+      rage[a.id.replace('userheader', '')] = on;
+      names[GW_BT.norm((a.querySelector('b') || a).textContent)] = on;
+      if (el.classList.contains('gwrage') !== on) el.classList.toggle('gwrage', on);
+      flame(a.parentNode, on, 'gwragef', a.nextSibling);
+    }
+    // мобильный «Участники» под логом — те же бойцы вторым списком
+    for (const a of document.querySelectorAll('div[data-comment="pdacells"] a[id^="userheader"]')) flame(a.parentNode, rage[a.id.replace('userheader', '')], 'gwragef', a.nextSibling);
+    for (const el of document.querySelectorAll('[id^="a_selector_"]')) flame(el.parentNode, rage[el.id.replace('a_selector_', '')], 'gwragef', el.nextSibling);
+    for (const img of document.querySelectorAll('div[data-comment="basic_tactical"] img[title]')) {
+      const k = GW_BT.norm(img.getAttribute('title'));
+      if (k in names) flame(img.parentNode, names[k], 'gwragem');
+    }
+  }
+  paint();
+  gwOnDom(paint, 0);
+})();
+
+// ======================================================================
 // 5. Наёмники: можно ли зайти (лог боя warlog.php) и подсветка списка боёв (war.php)
 // ======================================================================
 // Ничего не нажимает и не загружает: читает страницу и выводит плашки.
 (function () {
   'use strict';
   const ON_LIST = /\/war\.php$/.test(location.pathname);
-  if (ON_LIST ? !GW_SETTINGS.mercsWarList : !(GW_SETTINGS.mercsLog || GW_SETTINGS.dynCenter)) return;
+  if (ON_LIST ? !GW_SETTINGS.mercsWarList : !(GW_SETTINGS.mercsLog || GW_SETTINGS.dynCenter || GW_SETTINGS.dcCoord)) return;
   if (!ON_LIST && !location.pathname.startsWith('/warlog.php')) return;
 
   const MY_SYND = GW_CONFIG.syndId;    // бои своего синдиката в списке боёв не красим красным
@@ -1580,7 +1743,8 @@ var GW_WRANGE = (function () {
   // Строка начала боя: имена и синдикаты сторон (синдикаты лежат в скрытых комментариях <!-- s4780 -->)
   function parseStart(line, c) {
     const parseSide = (sel) => {
-      const el = line.nodes.find((n) => n.nodeType === 1 && n.matches(sel));
+      const top = line.nodes.filter((n) => n.nodeType === 1);
+      const el = top.find((n) => n.matches(sel)) || top.map((n) => n.querySelector(sel)).find(Boolean);
       if (!el) return null;
       const names = [], synds = new Set();
       const re = /<!--\s*s(\d+)\s*-->([^<]*?)\[\d+\]/g;
@@ -1908,8 +2072,7 @@ var GW_WRANGE = (function () {
     if (!GW_SETTINGS.mercsLog || /[?&]t=\d+/.test(location.search) || /Воспроизведение:/.test(document.body.textContent)) return;
     const extra = [c.unknownEvt, c.joinUnknownSide.length ? 'сторона ?: ' + c.joinUnknownSide.map((x) => c.disp[x] || x).join(', ') : ''].filter(Boolean).join('; ');
     const sr = stateFor(c, 'red'), sb = stateFor(c, 'blue');
-    render(redCell, sr, extra);
-    render(blueCell, sb, extra);
+    if (!GW_SETTINGS.dcCoord) { render(redCell, sr, extra); render(blueCell, sb, extra); }   // координатору наёмники не нужны
 
     // Запоминаем итог для списка боёв (храним 3 часа)
     if (bid) {
@@ -1922,7 +2085,7 @@ var GW_WRANGE = (function () {
   }
   // ---------- Динамический центр (часть 21) ----------
   // Центр — середина между самыми близкими друг к другу бойцами красных (слева, позиции меньше)
-  // и синих. Зашедший встаёт от центра на половину дальности оружия (с округлением вверх) со своей
+  // и синих. Зашедший встаёт от центра на половину дальности оружия со своей
   // стороны и достаёт врагов, до которых не дальше своей дальности. Позиции — числа «Расстояние» в списках.
   const DC_CLASS = 'gw-dc';
   function dcFighters(side) {
@@ -1954,8 +2117,7 @@ var GW_WRANGE = (function () {
   }
   // Куда встанет зашедший с дальностью r за сторону side и кого достанет
   function dcReach(r, side, cs, enemies) {
-    const dir = side === 'red' ? -1 : 1, half = Math.ceil(r / 2);
-    const spots = cs.map((x) => x + dir * half);
+    const spots = cs.map((x) => GW_BT.spot(x, side, r));
     const yes = [], edge = [];
     let near = Infinity;
     for (const e of enemies) {
@@ -1966,11 +2128,6 @@ var GW_WRANGE = (function () {
     }
     return { spots, yes, edge, near };
   }
-  // «грены 34 36; пули 38 40; авто 42 44» → [['грены', [34, 36]], …]
-  const dcGroups = () => String(GW_CONFIG.coordRanges || '').split(/[;\n]/).map((g) => {
-    const nums = (g.match(/\d+/g) || []).map(Number).filter((n) => n > 0 && n < 200);
-    return [g.replace(/[\d,]+/g, ' ').trim(), nums];
-  }).filter((g) => g[1].length);
   // Выбранная сторона входа: по бою; по умолчанию — сторона своего синдиката / где ты сам
   const DC_SIDE_KEY = 'gw_dc_side';
   const dcSideGet = () => (jget(DC_SIDE_KEY, {})[bid] || {}).s;
@@ -2087,7 +2244,7 @@ var GW_WRANGE = (function () {
     dcMapClear();
     document.querySelectorAll('.' + DC_CLASS).forEach((x) => x.remove());
     document.querySelectorAll('a[data-gwdc]').forEach((a) => { a.style.outline = ''; a.style.outlineOffset = ''; a.removeAttribute('data-gwdc'); a.title = ''; });
-    if (!GW_SETTINGS.dynCenter || !c) return;
+    if (!GW_SETTINGS.dynCenter || GW_SETTINGS.dcCoord || !c) return;   // у координатора — своя панель (часть 28)
     // только живой бой: в записи («Воспроизведение», ссылка с &t=ход) и в законченном бою нет таймера хода
     if (!document.getElementById('ticker') || /[?&]t=\d+/.test(location.search)) return;
     const red = dcFighters('red'), blue = dcFighters('blue');
@@ -2109,12 +2266,11 @@ var GW_WRANGE = (function () {
       }
       if (dead[bid]) meIn = (c.sides && c.sides[me]) || 'dead';
     }
-    if (meIn && !GW_SETTINGS.dcCoord) return;                // ты уже в бою (или убит) — себе считать нечего
-    if (meIn === 'dead') meIn = null;                        // убит, а сторона неизвестна — координатору выбор стороны
+    if (meIn) return;                                        // ты уже в бою (или убит) — считать нечего
     // сторона своего синдиката (или где ты сам) — выбирать нечего; иначе — кнопки «пойду за …»
     // своим считаем бой, только если сторона — синдикат (с союзом), а не сборная ничейного объекта
     const ours = (sd) => c.synds[sd].includes(MY_SYND) && !(c.free && c.free[sd]);
-    const fixed = meIn || (ours('red') ? 'red' : ours('blue') ? 'blue' : null);
+    const fixed = (ours('red') ? 'red' : ours('blue') ? 'blue' : null);
     const side = fixed || dcSideGet() || 'red';
     const redMax = Math.max(...red.map((f) => f.pos)), blueMin = Math.min(...blue.map((f) => f.pos));
     // центр берём со схемы боя (там он отмечен), иначе считаем: дробный — от нуля (0,5 → 1; −8,5 → −9)
@@ -2133,13 +2289,10 @@ var GW_WRANGE = (function () {
       'text-decoration:none;font-weight:bold;border:1px solid ' + (sd === 'red' ? '#cc6666' : '#6677cc') + ';' +
       (side === sd ? 'color:#fff;background:' + (sd === 'red' ? '#b03030' : '#30449e') : 'color:' + (sd === 'red' ? '#990000' : '#000099') + ';background:#fff') +
       '">' + label + '</a>';
-    const coord = GW_SETTINGS.dcCoord;
-    // в своём бою сторона известна — строку «за …» не показываем (координатору — только центр)
-    let html = fixed
-      ? (coord ? '<div><b>🎯 Центр: ' + fmt(center) + '</b></div>' : '')
-      : '<div><b>🎯 ' + (coord ? 'Центр: ' + fmt(center) + '</b> · ' : 'При входе</b> ') + 'пойду ' + btn('red', '⬅ за красных') + btn('blue', 'за синих ➡') + '</div>';
+    // в бою своего синдиката сторона известна — строку «за …» не показываем
+    let html = fixed ? '' : '<div><b>🎯 При входе</b> пойду ' + btn('red', '⬅ за красных') + btn('blue', 'за синих ➡') + '</div>';
 
-    if (!meIn && !dcDead()) {
+    if (!dcDead()) {
       const rg = dcRange();
       if (!rg.r) {
         html += '<div style="color:#aa6600;font-size:8pt">' + esc(rg.need) + ' (или впиши дальность в настройках скрипта)</div>';
@@ -2153,10 +2306,9 @@ var GW_WRANGE = (function () {
         });
         // гос. оружие в синд. бою — красным; гос. пистолет — оранжевым (бывает нужен, чтобы сломать ДЦ)
         const wc = rg.gov ? 'color:#cc0000;font-weight:bold' : rg.pistol ? 'color:#c06000;font-weight:bold' : 'color:#666';
-        html += '<div>' + (fixed && !coord ? '🎯 ' : '') + 'дальность <b>' + rg.r + '</b>' + (rg.how ? ' <span style="' + wc + '">(' + esc(rg.how) + ')</span>' : '') + '</div>';
+        html += '<div>' + (fixed ? '🎯 ' : '') + 'дальность <b>' + rg.r + '</b>' + (rg.how ? ' <span style="' + wc + '">(' + esc(rg.how) + ')</span>' : '') + '</div>';
         if (rg.gov) html += '<div style="color:#cc0000;font-weight:bold">⚠ надето гос. оружие</div>';
         else if (rg.pistol) html += '<div style="color:#c06000">пистолет — годится, только если нужно сломать ДЦ</div>';
-        if (coord) html += '<div>встанешь на <b>' + x.spots.map(fmt).join('/') + '</b></div>';
         // расстояния до врагов после входа: ближние первыми, достанешь — зелёным
         const sp = x.spots[0];
         const list = enemies.map((e) => ({ e, d: Math.abs(e.pos - sp) })).sort((a, b) => a.d - b.d);
@@ -2165,24 +2317,6 @@ var GW_WRANGE = (function () {
         if (!x.yes.length) html += '<div style="color:#cc0000">никого не достанешь: нужна дальность ' + x.near + '+</div>';
         try { dcMapDraw(sp, center, side, x.yes, red.concat(blue)); } catch (e) { /* схема необязательна */ }
       }
-    }
-    if (GW_SETTINGS.dcCoord) {                             // для координатора: по группам дальностей
-      let rows = '';
-      for (const [label, nums] of dcGroups()) {
-        nums.forEach((r, i) => {
-          const x = dcReach(r, side, cs, enemies);
-          const who = x.yes.map((e) => nm(e)).concat(x.edge.map((e) => nm(e, 1)));
-          rows += '<tr style="border-top:' + (i ? '0' : '1px solid #d6ead6') + '">' +
-            '<td style="padding:1px 4px;text-align:left;font-weight:bold;white-space:nowrap">' + (i ? '' : esc(label)) + '</td>' +
-            '<td style="padding:1px 4px;text-align:right;white-space:nowrap">' + r + ' → ' + x.spots.map(fmt).join('/') + '</td>' +
-            '<td style="padding:1px 4px;text-align:left">' + (who.length
-              ? '<span style="color:#2e7d32"><b>' + who.length + '</b> — ' + who.join(', ') + '</span>'
-              : '<span style="color:#cc0000">никого (ближ. ' + x.near + ')</span>') + '</td></tr>';
-        });
-      }
-      if (rows) html += '<div style="margin-top:4px;padding-top:3px;border-top:1px dashed #99cc99;font-size:8pt">' +
-        '<div style="color:#666">Наши ' + (side === 'red' ? 'за красных' : 'за синих') + ' зайдут:</div>' +
-        '<table style="margin:0 auto;border-collapse:collapse;font-size:8pt">' + rows + '</table></div>';
     }
     div.innerHTML = html;
     div.addEventListener('click', (e) => {
@@ -4193,6 +4327,576 @@ var GW_WRANGE = (function () {
 })();
 
 // ======================================================================
+// 28. Режим координатора: сводка по командам, сбор приказа, замены
+// ======================================================================
+// Включается галочкой в настройках (по умолчанию выключен). Плашки наёмников и расчёт «при входе» для себя
+// в этом режиме скрыты. Скрипт ничего не отправляет: готовый приказ только подставляется в поле чата.
+(function () {
+  'use strict';
+  if (!GW_SETTINGS.dcCoord || !(GW_BT.FIGHT || GW_BT.WATCH)) return;
+  const FIGHT = GW_BT.FIGHT, norm = GW_BT.norm;
+  const bid = (/[?&]bid=(\d+)/.exec(location.search) || [])[1] || ((document.querySelector('form input[name=bid]') || {}).value) || '';
+  if (!bid || /[?&]t=\d+/.test(location.search) || !document.getElementById('ticker')) return;   // только живой бой
+  const PDA = !!(document.getElementById('friends_list_div') || document.getElementById('left_list_div'));
+
+  const jget = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) || d; } catch (e) { return d; } };
+  const jset = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const key = (s) => norm(s).replace(/\s*\[NPC\]$/i, '').replace(/ё/g, 'е').toLowerCase();
+  const nick = (s) => norm(s).replace(/\s*\[NPC\]$/i, '');
+  const PFX = String(GW_CONFIG.coordPrefix || '!*');
+  const SNIPE = Math.max(1, +GW_CONFIG.sniperDmg || 150);
+
+  // ---------- Навыки: [сокращение, сколько ходов действует] ----------
+  const COMMON = { 'силовое поле': ['СП', 2], 'медик': ['Мед', 1], 'инсайт': ['Инс', 2], 'перевязка': ['Пер', 3] };
+  const SPEC = {
+    snipe: { 'авиаудар': ['Ави', 1], 'шаг назад': ['ШН', 1], 'личный враг': ['ЛВ', 2] },
+    heavy: { 'свинцовый дождь': ['СД', 1], 'подавление огня': ['ПО', 3], 'свинцовый ливень': ['СЛ', 2], 'заградительный огонь': ['ЗО', 1] },
+    auto: { 'попутный ветер': ['ПВ', 2], 'ближний бой': ['ББ', 2], 'бронебойные пули': ['БП', 2] },
+    sgun: { 'выстрел из тени': ['ВТ', 3], 'длинные руки': ['ДР', 3], 'точный залп': ['ТЗ', 1], 'картечь': ['Кар', 1] },
+    pistols: { 'рывок вперед': ['РВ', 2], 'выстрел правши': ['ВП', 1], 'двойной удар': ['ДУ', 1] },
+    explosives: { 'большой взрыв': ['БВ', 1], 'дымовой залп': ['ДЗ', 1], 'выстрел с самонаведением': ['СН', 1], 'рокетджамп': ['РД', 1] },
+  };
+  const skillOf = (s) => {
+    if (COMMON[s]) return { ab: COMMON[s][0], d: COMMON[s][1], common: true };
+    for (const t in SPEC) if (SPEC[t][s]) return { ab: SPEC[t][s][0], d: SPEC[t][s][1], common: false };
+    return { ab: s.slice(0, 3), d: 1, common: false };
+  };
+
+  // ---------- Память боя ----------
+  const MEM = 'gw_coord_' + bid, UI = 'gw_coord_ui', RNG = 'gw_coord_rng', SEL = 'gw_coord_sel_' + bid;
+  try {                                                   // бои старше двух суток не нужны
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (/^gw_coord_\d+$/.test(k || '') && k !== MEM && Date.now() - (jget(k, {}).t || 0) > 2 * 86400000) localStorage.removeItem(k);
+    }
+  } catch (e) {}
+  const mem = Object.assign({ sk: {}, ord: [], from: 0, side: '' }, jget(MEM, {}));
+  let memRaw = JSON.stringify(mem);
+  function saveMem() { const r = JSON.stringify(mem); if (r === memRaw) return; mem.t = Date.now(); memRaw = JSON.stringify(mem); jset(MEM, mem); }
+  const ui = Object.assign({ open: !PDA, full: !PDA, sort: 'num' }, jget(UI, {}));
+  const sel = Object.assign({ who: [], tgt: '', skill: '', plan: [] }, (() => { try { return JSON.parse(sessionStorage.getItem(SEL)); } catch (e) { return null; } })() || {});
+  const saveSel = () => { try { sessionStorage.setItem(SEL, JSON.stringify(sel)); } catch (e) {} };
+
+  // ---------- Лог ----------
+  function curTurn() {
+    const inp = document.querySelector('form[name=battleform] input[name=turn]');
+    if (inp && +inp.value) return +inp.value;
+    const m = /Ход #(\d+)/.exec(document.title) || /Ход #(\d+)/.exec((document.getElementById('timer_block0') || {}).textContent || '');
+    return m ? +m[1] : 0;
+  }
+  // Навыки из лога (подчёркнутый ник с подсказкой) и что бойцы сделали в последнем ходе
+  function readLog() {
+    const els = FIGHT ? [document.getElementById('battlelog_div0')]
+      : [...document.querySelectorAll('div[class^="warlog_turn"]')].concat(document.getElementById('chatlog_block0'));
+    const html = els.filter(Boolean).map((x) => x.innerHTML).join('<br>');
+    const segs = [];
+    let min = 0, max = 0;
+    for (const g of html.split(/<br\s*\/?>/i)) {
+      const m = /turn:\s*(\d+)/.exec(g) || /#(\d+)\s*:/.exec(g);
+      if (/начался бой/.test(g)) min = 1;
+      if (!m || /talk\s*-/.test(g)) continue;
+      const t = +m[1];
+      if (t && /warlog_|пропускает ход|подходит/.test(g)) { if (!min || t < min) min = t; if (t > max) max = t; }
+      segs.push([t, g]);
+    }
+    const act = {};
+    const div = document.createElement('div');
+    for (const [t, g] of segs) {
+      const last = t === max && /(стрел|метил|целил|палил|пропускает ход|взорвал|активирует|запустил|закрывает)/.test(g);
+      if (!last && !/showtitle/.test(g)) continue;
+      div.innerHTML = g;
+      const bs = [...div.querySelectorAll('b')].filter((b) => !b.closest('.warlog_damage')).map((b) => norm(b.textContent));
+      if (!bs.length) continue;
+      const sp = div.querySelector('span[title]');
+      if (sp && /стрел|метил|целил|палил|взорвал|запустил|активирует|Взрыв|лечит|закрывает|отходит/.test(g)) {
+        const who = key(sp.textContent), own = mem.sk[who] || (mem.sk[who] = {});
+        for (const s of sp.getAttribute('title').split(/\s*\+\s*/)) { const k = norm(s).replace(/ё/g, 'е').toLowerCase(); if (k && !own[k]) own[k] = t; }
+      }
+      if (!last) continue;
+      const a = act[key(bs[0])] || (act[key(bs[0])] = { tgt: [] });
+      if (/пропускает ход/.test(g)) { if (!/замена/.test(g)) a.skip = true; }
+      else if (/(стрел|метил|целил|палил)/.test(g) && bs[1]) a.tgt.push(key(bs[1]));
+      else a.other = true;
+    }
+    if (min && (!mem.from || min < mem.from)) mem.from = min;
+    return { act, turn: max };
+  }
+  // Ходы, которые наши уже заявили (игра показывает их в своём бою)
+  function declared() {
+    const box = document.getElementById('current_turn_div'), out = {};
+    if (!box) return out;
+    const div = document.createElement('div');
+    for (const g of box.innerHTML.split(/<br\s*\/?>/i)) {
+      div.innerHTML = g;
+      const m = /^(.+?):\s/.exec(norm(div.textContent) + ' ');
+      if (!m) continue;
+      const n = /»\s*(\d+)\./.exec(norm(div.textContent));
+      out[key(m[1])] = { num: n ? +n[1] : 0 };
+    }
+    return out;
+  }
+
+  // ---------- Команды ----------
+  let T = null;                                           // разбор страницы: { our, foe, side, c, … }
+  function readAll() {
+    const tm = GW_BT.teams();
+    let [a, b] = tm;
+    const cache = jget('gwMerc_' + bid, {}), sy = cache.synds || {};
+    let side, fixed = true;
+    if (FIGHT) {
+      const p = (l) => { const x = l.map((f) => f.pos).filter((v) => v !== null); return x.reduce((s, v) => s + v, 0) / (x.length || 1); };
+      side = p(a) <= p(b) ? 'red' : 'blue';
+    } else {
+      const me = key(GW_ME.nick), mine = (sd) => (sy[sd] || []).includes(GW_CONFIG.syndId) && !(cache.free && cache.free[sd]);
+      const has = (l) => me && l.some((f) => key(f.name) === me);
+      side = has(a) ? 'red' : has(b) ? 'blue' : mine('red') ? 'red' : mine('blue') ? 'blue' : '';
+      if (!side) { side = mem.side || 'red'; fixed = false; }
+      if (side === 'blue') [a, b] = [b, a];
+    }
+    const alive = (l) => l.filter((f) => f.hp > 0 || !f.max);
+    a = alive(a); b = alive(b);
+    const red = side === 'red' ? a : b, blue = side === 'red' ? b : a;
+    let c = GW_BT.mapCenter(a.concat(b)), up;                                             // центр со схемы, иначе считаем
+    const calc = GW_BT.center(red, blue, FIGHT ? true : undefined);
+    if (c === null) c = calc;
+    if (FIGHT) up = c === calc;
+    for (const f of a.concat(b)) { f.k = key(f.name); f.line = c === null || f.pos === null ? null : Math.abs(f.pos - c); f.sk = mem.sk[f.k] || {}; }
+    // дальности бойцов запоминаем: у ожидающих замены оружие не видно
+    const rng = jget(RNG, {});
+    let ch = false;
+    for (const f of a.concat(b)) if (f.enter !== null) {
+      const k = 'u' + f.id, v = [f.enter, f.guns.map((g) => g.n).join(' + ')];
+      if (rng[k] && rng[k].join() === v.join()) continue;
+      delete rng[k]; rng[k] = v; ch = true;
+    }
+    if (ch) { const ks = Object.keys(rng); ks.slice(0, Math.max(0, ks.length - 1500)).forEach((k) => delete rng[k]); jset(RNG, rng); }
+    return { our: a, foe: b, side, fixed, c, up, flip: !!tm.flip, synds: { our: sy[side] || [], foe: sy[side === 'red' ? 'blue' : 'red'] || [] }, slots: slots(side), cand: candidates(a.concat(b)), rng };
+  }
+  function slots(side) {                                  // сколько замен осталось: «[2 замены]» (ПК) или «(16+3)» (мобильная)
+    const one = (sd) => {
+      const el = document.getElementById(sd === 'red' ? 'show_leftusers_button' : 'show_rightusers_button');
+      if (el) { const m = /\(\d+\s*(?:\+\s*(\d+))?\)/.exec(el.textContent); return m && !FIGHT ? +(m[1] || 0) : null; }
+      const td = [...document.querySelectorAll('td.redhead')].find((x) => new RegExp((sd === 'red' ? 'Красная' : 'Синяя') + '\\s+команда').test(x.textContent));
+      const m = td && /\[(\d+)\s*замен/.exec(td.textContent);
+      return td ? (m ? +m[1] : 0) : null;
+    };
+    return { our: one(side), foe: one(side === 'red' ? 'blue' : 'red') };
+  }
+  // Кто может войти: зелёные ники в «Наблюдателях», которых ещё нет в бою
+  function candidates(inFight) {
+    const td = document.getElementById('observers_block0') ||
+      [...document.querySelectorAll('td')].find((t) => !t.querySelector('td') && /^\s*Наблюдатели/.test(t.textContent));
+    const here = new Set(inFight.map((f) => f.id)), out = [];
+    if (td) for (const a of td.querySelectorAll('a[href*="info.php?id="]')) {
+      const id = (/id=(\d+)/.exec(a.getAttribute('href')) || [])[1];
+      if (!/33AA33/i.test(a.getAttribute('style') || '') && !/rgb\(51, 170, 51\)/.test(a.style.color) || here.has(id)) continue;
+      const s = a.parentNode.querySelector('a[href*="syndicate.php?id="]');
+      out.push({ id, name: norm(a.textContent), synd: s ? +(/id=(\d+)/.exec(s.getAttribute('href')) || [])[1] : 0 });
+    }
+    return out;
+  }
+
+  // ---------- Проверка приказа ----------
+  const dist = (f, e) => (f.pos === null || e.pos === null ? null : Math.abs(f.pos - e.pos));
+  const can = (f, e) => { const d = dist(f, e); return d === null || f.reach === null ? null : d <= f.reach; };
+  function check(who, tgt, skill) {
+    const w = [];
+    for (const f of who) {
+      const far = /длинные руки/.test(skill), r = f.reach === null ? null : f.reach + (/большой взрыв/.test(skill) ? 1 : 0);
+      if (tgt && !far) {
+        const d = dist(f, tgt);
+        if (r === null) w.push(['?', nick(f.name) + ': дальность оружия неизвестна, до цели ' + d]);
+        else if (d !== null && d > r) w.push(['!', nick(f.name) + ' не достаёт: до цели ' + d + ', дальность ' + r + ' (не хватает ' + (d - r) + ')']);
+      }
+      if (skill) {
+        const s = skillOf(skill);
+        const was = Object.keys(f.sk).find((k) => (k === skill ? true : skillOf(k).common === s.common));
+        if (was) w.push(['!', nick(f.name) + ': ' + (s.common ? 'общий навык' : 'навык оружия') + ' уже использован (' + was + ', ход ' + f.sk[was] + ')']);
+        else if (!s.common && f.type && SPEC[f.type] && !SPEC[f.type][skill]) w.push(['!', nick(f.name) + ': у его оружия нет навыка «' + skill + '»']);
+      }
+    }
+    return w;
+  }
+  // Разбор приказа, набранного в чате: «!*ник1, ник2 - 9, попутный ветер; ник3 - 10»
+  function parseOrder(text) {
+    text = norm(text);
+    if (!text.startsWith(PFX)) return [];
+    const out = [];
+    for (const part of text.slice(PFX.length).split(';')) {
+      const i = part.lastIndexOf(' - ');
+      if (i < 0) continue;
+      const names = part.slice(0, i).split(',').map(key).filter(Boolean), right = norm(part.slice(i + 3));
+      const who = T.our.filter((f) => names.includes(f.k));
+      const n = /^(\d+)/.exec(right);
+      const tgt = (n && T.foe.find((e) => e.num === +n[1])) || T.foe.find((e) => key(right.split(',')[0]) === e.k) || null;
+      const low = right.toLowerCase().replace(/ё/g, 'е');
+      const skill = Object.keys(COMMON).concat(...Object.values(SPEC).map(Object.keys)).find((s) => low.includes(s)) || '';
+      if (who.length) out.push({ who, tgt, skill });
+    }
+    return out;
+  }
+
+  // ---------- Поле чата ----------
+  const field = () => document.getElementById('message_to_warlog') || document.getElementById('msgline') || document.getElementById('newmessage_id');
+  (function chat() {
+    const f = field();
+    if (!f) return;
+    const base = f.value;
+    // В наблюдении на ПК поле не мешает автообновлению — «!*» стоит всегда. В своём бою и на мобильной непустое поле
+    // останавливает обновление страницы, поэтому «!*» появляется при касании и убирается, если ничего не написано.
+    const always = GW_BT.WATCH && f.id === 'message_to_warlog';
+    if (always && !f.value) f.value = PFX;
+    f.addEventListener('focus', () => { if (!f.value || f.value === base && base.length < 2) { f.value = PFX; f.setSelectionRange(PFX.length, PFX.length); } });
+    f.addEventListener('blur', () => { if (!always && f.value === PFX) f.value = base; });
+    f.addEventListener('input', () => warnTyped());
+    if (f.form) f.form.addEventListener('submit', () => {   // запоминаем приказ, чтобы потом сверить с ходом
+      for (const o of parseOrder(f.value)) if (o.tgt) for (const w of o.who) {
+        mem.ord = mem.ord.filter((x) => !(x.t === curTurn() && x.w === w.k)).slice(-150);
+        mem.ord.push({ t: curTurn(), w: w.k, e: o.tgt.k, n: o.tgt.num });
+      }
+      saveMem();
+    });
+  })();
+  function toChat(text) {
+    const f = field();
+    if (!f) { copy(PFX + text); return; }
+    const v = norm(f.value);
+    f.value = v.startsWith(PFX) && v.length > PFX.length ? v + '; ' + text : PFX + text;
+    f.focus();
+    try { f.setSelectionRange(f.value.length, f.value.length); } catch (e) {}
+    warnTyped();
+  }
+  function copy(text, el) {
+    const done = () => { if (el) { const t = el.textContent; el.textContent = '✓'; setTimeout(() => { el.textContent = t; }, 700); } };
+    const old = () => {
+      const t = document.createElement('textarea');
+      t.value = text; t.style.cssText = 'position:fixed;left:-999px;top:0'; document.body.appendChild(t); t.select();
+      try { document.execCommand('copy'); done(); } catch (e) {}
+      t.remove();
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, old); else old();
+  }
+
+  // ---------- Замены: расчёт очереди ----------
+  // Каждый вошедший, если он ближе к врагу, становится новой точкой отсчёта центра для следующих
+  function simulate(plan) {
+    const P = { red: [], blue: [] }, me = T.side, he = me === 'red' ? 'blue' : 'red';
+    P[me] = T.our.map((f) => ({ pos: f.pos })); P[he] = T.foe.map((f) => ({ pos: f.pos, f }));
+    const res = plan.map((p) => {
+      const side = p.foe ? he : me, c = GW_BT.center(P.red, P.blue, T.up);
+      if (c === null || p.r === null || p.r === '') return { p, c, pos: null };
+      const pos = GW_BT.spot(c, side, +p.r);
+      P[side].push({ pos, f: { name: p.name, num: 0 }, plan: true });
+      return { p, c, pos, c2: GW_BT.center(P.red, P.blue, T.up) };
+    });
+    for (const x of res) {
+      if (x.pos === null) { x.hit = []; continue; }
+      const en = P[x.p.foe ? me : he];
+      x.hit = en.map((e) => ({ f: e.f, d: Math.abs(e.pos - x.pos) })).filter((e) => e.d <= +x.p.r).sort((u, v) => u.d - v.d);
+      x.near = en.length ? Math.min(...en.map((e) => Math.abs(e.pos - x.pos))) : null;
+    }
+    return res;
+  }
+  const score = (plan) => simulate(plan).reduce((s, x) => s + (x.p.foe ? 0 : x.hit.length + (x.hit.length ? 0.01 : 0)), 0);
+  function bestOrder(plan) {                              // свои переставляются, вошедшие враги остаются на своих местах
+    const own = plan.filter((p) => !p.foe && p.r !== null && p.r !== '');
+    if (own.length < 2) return plan;
+    const fill = (perm) => { let i = 0; return plan.map((p) => (own.includes(p) ? perm[i++] : p)); };
+    let best = plan, bs = score(plan);
+    const see = (perm) => { const q = fill(perm), s = score(q); if (s > bs + 1e-9) { bs = s; best = q; } };
+    if (own.length <= 6) {
+      const go = (a, rest) => { if (!rest.length) see(a); rest.forEach((x, i) => go(a.concat(x), rest.filter((_, j) => j !== i))); };
+      go([], own);
+    } else {                                              // длинная очередь: сначала малые дальности, затем улучшаем перестановками
+      let cur = own.slice().sort((x, y) => x.r - y.r);
+      see(cur);
+      for (let k = 0; k < 3; k++) for (let i = 0; i < cur.length; i++) for (let j = i + 1; j < cur.length; j++) {
+        const n = cur.slice(); [n[i], n[j]] = [n[j], n[i]];
+        if (score(fill(n)) > score(fill(cur))) { cur = n; see(cur); }
+      }
+    }
+    return best;
+  }
+
+  // ---------- Вид ----------
+  const css = document.createElement('style');
+  css.textContent = `
+.gwc{margin:5px auto;max-width:1100px;box-sizing:border-box;font:8pt/1.3 verdana,geneva,arial;color:#003300;background:#f5fff5;border:1px solid #99cc99;border-radius:4px;text-align:left}
+.gwc *{box-sizing:border-box}
+.gwc-h{display:flex;flex-wrap:wrap;gap:3px 10px;align-items:center;padding:4px 8px;background:#d0eed0;cursor:pointer}
+.gwc-b{padding:4px 6px}.gwc-2{display:flex;gap:8px;align-items:flex-start}.gwc-2>div{flex:1 1 0;min-width:0}
+.gwc table{border-collapse:collapse;width:100%;font-size:8pt}.gwc td,.gwc th{padding:1px 3px;font-size:8pt;white-space:nowrap;text-align:right;color:#003300}
+.gwc th{font-weight:normal;color:#557755;font-size:7pt;cursor:pointer}.gwc tr.r{border-top:1px solid #d6ead6;cursor:pointer}.gwc tr.r:hover{background:#e6f8e6}
+.gwc .nk{width:99%;max-width:0;text-align:left;padding:1px 2px}
+.gwc .bar{position:relative;display:flex;justify-content:space-between;gap:4px;height:19px;line-height:17px;padding:0 4px;border:1px solid #a9cfa9;border-radius:3px;background:#fff;overflow:hidden}
+.gwc .bar i{position:absolute;left:0;top:0;bottom:0;background:#b5e3b5}.gwc .bar b,.gwc .bar span{position:relative;overflow:hidden;text-overflow:ellipsis}.gwc .bar span{flex:none;color:#335533}
+.gwc .rg .bar{border-color:#ff8c00;box-shadow:0 0 0 1px #ff8c00}.gwc .rg .bar i{background:#ffc46b}
+.gwc tr.on{background:#cfe0ff!important}.gwc tr.tg{background:#ffd3d3!important}.gwc tr.no{opacity:.45}
+.gwc .ok{color:#1b7e2a;font-weight:bold}.gwc .bad{color:#cc0000;font-weight:bold}.gwc .mut{color:#668866}
+.gwc .sk{display:inline-block;min-width:18px;padding:0 2px;border-radius:3px;background:#dfe7f7;color:#223a7a;text-align:center;font-size:7pt}.gwc .sk.a{background:#30449e;color:#fff}.gwc .sk.f{background:none;color:#99bb99}
+.gwc a{color:#004400;font-size:8pt;text-decoration:none;cursor:pointer}
+.gwc .bt{display:inline-block;padding:2px 8px;border:1px solid #88bb88;border-radius:10px;background:#fff}.gwc .bt.x{background:#2e7d32;color:#fff;border-color:#2e7d32}.gwc .bt.s{background:#30449e;color:#fff;border-color:#30449e}
+.gwc .kl{margin-left:auto;padding:0 4px;border-radius:3px;background:#cc0000;color:#fff;position:relative;flex:none}
+.gwc .bx{margin-top:5px;padding:5px 6px;border-top:1px dashed #99cc99}.gwc .cmd{flex:1 1 240px;padding:3px 6px;border:1px solid #99cc99;border-radius:3px;background:#fff;min-height:21px;font-weight:bold;white-space:normal;word-break:break-word}
+.gwc .fl{display:flex;flex-wrap:wrap;gap:4px 5px;align-items:center}.gwc input,.gwc select{font-size:8pt;padding:1px 2px}
+.gwc.m{font-size:9pt}.gwc.m td,.gwc.m a,.gwc.m .bar{font-size:9pt}.gwc.m .bar{height:26px;line-height:24px}.gwc.m .gwc-2{display:block}.gwc.m .bt{padding:5px 11px;border-radius:14px}
+.gwc.m .wide{overflow-x:auto}.gwc.m.full .nk{min-width:175px}`;
+  document.head.appendChild(css);
+
+  const root = document.createElement('div');
+  root.className = 'gwc' + (PDA ? ' m' : '');
+  function place() {
+    if (root.isConnected) return true;
+    if (!FIGHT) {
+      const area = document.getElementById('battle_area_block0');                       // ПК: между схемой и чатом
+      if (area) { area.after(root); return true; }
+    }
+    const lb = document.getElementById('show_leftusers_button'), t = lb && lb.closest('table');   // мобильная: под строкой команд
+    if (t) { t.after(root); return true; }
+    const map = document.querySelector('div[data-comment="basic_tactical"]'), mb = map && map.closest('div.greenbrightbg');
+    if (mb) { mb.after(root); return true; }                                             // ПК, свой бой: под схемой
+    const f = field(), tb = f && f.closest('table');
+    if (tb) { tb.before(root); return true; }
+    return false;
+  }
+
+  const sign = (x) => ((T.flip ? -x : x) < 0 ? '−' : '') + Math.abs(x);                // место — как его показывает игра
+  const avg = (l, k) => (l.length ? Math.round(l.reduce((s, f) => s + f[k], 0) / l.length) : 0);
+  const pct = (f) => (f.max ? Math.round(f.hp / f.max * 100) : 0);
+  const COLS = [['num', '№'], ['hp', 'боец, HP'], ['line', 'лин', 'Расстояние до динамического центра'], ['bonus', 'урон', 'Бонус урона, %'], ['arm', 'бр', 'Активная защита, %: среднее по голове, корпусу и ногам'], ['vis', 'вид', 'Видимость, %'], ['gren', 'граната'], ['sk', 'навыки', 'Слева — навык оружия, справа — общий. ○ — ещё не использован, синий — действует сейчас']];
+
+  function skillCells(f, cur) {
+    const cell = (common) => {
+      const k = Object.keys(f.sk).find((s) => skillOf(s).common === common);
+      if (!k) return '<span class="sk f" title="' + (common ? 'Общий навык' : 'Навык оружия') + ' ещё не использован">○</span>';
+      const s = skillOf(k), left = f.sk[k] + s.d - cur;
+      return '<span class="sk' + (left > 0 ? ' a' : '') + '" title="' + esc(k) + ', ход ' + f.sk[k] + (left > 0 ? ', может действовать ещё ' + left + ' ход.' : '') + '">' + esc(s.ab) + '</span>';
+    };
+    return cell(false) + ' ' + cell(true);
+  }
+  function table(list, foe, cur, decl) {
+    const other = foe ? T.our : T.foe, who = T.our.filter((f) => sel.who.includes(f.id)), tgt = T.foe.find((e) => e.id === sel.tgt);
+    const S = ui.sort, by = { num: (f) => f.num, hp: pct, line: (f) => (f.line === null ? 999 : f.line), bonus: (f) => -f.bonus, arm: (f) => f.arm, vis: (f) => -f.vis, gren: (f) => (f.gren ? 0 : 1), sk: (f) => Object.keys(f.sk).length }[S] || ((f) => f.num);
+    const showTurn = !foe && (FIGHT || mem.ord.some((o) => o.t === cur));
+    const cols = COLS.filter((c) => ui.full || ['num', 'hp', 'line', 'sk'].includes(c[0]));
+    let h = '<table><tr>' + cols.map((c) => '<th data-sort="' + c[0] + '" title="' + esc((c[2] ? c[2] + '. ' : '') + 'Нажми, чтобы отсортировать') + '"' + (c[0] === 'hp' ? ' style="text-align:left"' : '') + '>' + c[1] + (S === c[0] ? ' ▾' : '') + '</th>').join('') +
+      '<th title="' + (foe ? 'Сколько наших достают его сейчас' : 'Скольких врагов достаёт сейчас') + '">' + (foe ? 'дост.' : 'цели') + '</th>' + (showTurn ? '<th title="Кого заявил целью. Зелёный — как в приказе, красный — другая цель">ход</th>' : '') + '<th></th></tr>';
+    for (const f of list.slice().sort((x, y) => by(x) - by(y) || x.num - y.num)) {
+      const rage = f.hp * 2 < f.max, hit = other.filter((o) => (foe ? can(o, f) : can(f, o)));
+      const unk = foe ? other.some((o) => can(o, f) === null) : f.reach === null;
+      let cls = 'r' + (rage ? ' rg' : '');
+      if (foe ? sel.tgt === f.id : sel.who.includes(f.id)) cls += foe ? ' tg' : ' on';
+      else if (foe ? who.length && !tgt && who.every((w) => can(w, f) === false) : tgt && can(f, tgt) === false) cls += ' no';
+      const lc = !foe && tgt ? (can(f, tgt) ? 'ok' : can(f, tgt) === false ? 'bad' : '') : '';
+      let kill = '';
+      if (foe) {
+        const sn = T.our.filter((o) => o.type === 'snipe' && can(o, f)), need = Math.ceil(f.hp / SNIPE);
+        if (need <= sn.length) kill = '<a class="kl" data-kill="' + f.id + '" title="Добить: хватит ' + need + ' снайп. по ' + SNIPE + ' (достают: ' + esc(sn.map((x) => nick(x.name)).join(', ')) + '). Нажми — соберу приказ">⌖' + need + '</a>';
+      }
+      const cell = {
+        num: '<td class="mut">' + f.num + '</td>',
+        hp: '<td class="nk"><div class="bar" title="' + esc(f.name) + ': ' + f.hp + '/' + f.max + (rage ? ' — ярость' : '') + (f.guns.length ? '\n' + esc(f.guns.map((g) => g.n + ' — дальность ' + g.r).join('\n')) : '') + '\nНанёс ' + f.dmg + (f.last ? ', за прошлый ход ' + f.last : '') + '"><i style="width:' + pct(f) + '%"></i><b>' + (rage ? '🔥' : '') + esc(f.name) + '</b>' + kill + '<span>' + (ui.full ? f.hp + ' · ' : '') + pct(f) + '%</span></div></td>',
+        line: '<td class="' + lc + '" title="Место ' + (f.pos === null ? '?' : sign(f.pos)) + (f.reach === null ? '' : ', дальность ' + f.reach) + '">' + (f.line === null ? '?' : f.line) + '</td>',
+        bonus: '<td>+' + f.bonus + '%</td>', arm: '<td>' + f.arm + '</td>', vis: '<td>' + f.vis + '%</td>',
+        gren: '<td>' + (f.gren ? esc(f.gren) : '<span class="mut">—</span>') + '</td>', sk: '<td>' + skillCells(f, cur) + '</td>',
+      };
+      let turn = '';
+      if (showTurn) {
+        const o = mem.ord.find((x) => x.t === cur && x.w === f.k), d = decl[f.k];
+        turn = '<td>' + (d ? (d.num ? '<span class="' + (o ? (o.n === d.num ? 'ok' : 'bad') : '') + '" title="' + (o ? 'Приказ: ' + o.n : 'Приказа не было') + '">→' + d.num + '</span>' : '✓') : '<span class="mut" title="' + (o ? 'Приказ: ' + o.n + '. ' : '') + (FIGHT ? 'Ещё не сходил' : '') + '">' + (o ? o.n + (FIGHT ? '…' : '') : '…') + '</span>') + '</td>';
+      }
+      h += '<tr class="' + cls + '" data-' + (foe ? 'foe' : 'own') + '="' + f.id + '">' + cols.map((c) => cell[c[0]]).join('') +
+        '<td title="' + esc((foe ? 'Достают: ' : 'Достаёт: ') + (hit.map((o) => (foe ? '' : o.num + ' ') + nick(o.name)).join(', ') || 'никто')) + '">' + hit.length + (unk ? '?' : '') + '</td>' + turn +
+        '<td><a data-copy="' + esc(nick(f.name)) + '" title="Скопировать ник">⧉</a></td></tr>';
+    }
+    return h + '</table>';
+  }
+  function head(list, foe, name) {
+    const hp = list.reduce((s, f) => s + f.hp, 0), max = list.reduce((s, f) => s + f.max, 0), sl = foe ? T.slots.foe : T.slots.our;
+    const rage = list.filter((f) => f.hp * 2 < f.max).length;
+    const red = (T.side === 'red') !== foe;
+    return '<div style="padding:2px 3px"><b style="color:' + (red ? '#990000' : '#000099') + '">' + name + ' ' + list.length + '</b>' + (sl === null ? '' : ' <span class="mut">+' + sl + ' зам.</span>') +
+      ' · HP <b>' + (max ? Math.round(hp / max * 100) : 0) + '%</b> · броня <b>' + avg(list, 'arm') + '%</b> · вид. <b>' + avg(list, 'vis') + '%</b> · урон <b>+' + avg(list, 'bonus') + '%</b>' + (rage ? ' · 🔥' + rage : '') + '</div>';
+  }
+
+  function orderText() {
+    const who = T.our.filter((f) => sel.who.includes(f.id)).sort((a, b) => sel.who.indexOf(a.id) - sel.who.indexOf(b.id)), tgt = T.foe.find((e) => e.id === sel.tgt);
+    if (!who.length) return '';
+    const right = [tgt ? (GW_CONFIG.coordTarget === 'номер' ? tgt.num : tgt.num + ' ' + nick(tgt.name)) : '', sel.skill].filter(Boolean).join(', ');
+    return who.map((f) => nick(f.name)).join(', ') + (right ? ' - ' + right : '');
+  }
+  const warnHtml = (w) => w.map((x) => '<div class="' + (x[0] === '!' ? 'bad' : 'mut') + '">' + (x[0] === '!' ? '⚠ ' : '') + esc(x[1]) + '</div>').join('');
+  function orderBox() {
+    const who = T.our.filter((f) => sel.who.includes(f.id)), tgt = T.foe.find((e) => e.id === sel.tgt), text = orderText();
+    let h = '<div class="bx"><div class="fl"><b>Приказ</b><span class="cmd">' + (text ? esc(PFX + text) : '<span class="mut" style="font-weight:normal">нажми на своих, затем на врага</span>') + '</span>' +
+      (text ? '<a class="bt x" data-act="chat">В чат</a><a class="bt" data-copy="' + esc(PFX + text) + '">⧉</a>' : '') + (text || tgt ? '<a class="bt" data-act="clear">✕</a>' : '') + '</div>';
+    if (who.length) {
+      const types = [...new Set(who.map((f) => f.type))].filter((t) => SPEC[t]);
+      const all = [].concat(...types.map((t) => Object.keys(SPEC[t]).map((s) => [s, t])), Object.keys(COMMON).map((s) => [s, '']));
+      h += '<div class="fl" style="margin-top:4px"><span class="mut">Навык:</span>' + all.map(([s, t]) => {
+        const free = who.filter((f) => (!t || f.type === t) && !Object.keys(f.sk).some((k) => skillOf(k).common === !t)).length;
+        return '<a class="bt' + (sel.skill === s ? ' s' : '') + '" data-skill="' + s + '"' + (free ? '' : ' style="opacity:.4" title="Уже использован"') + '>' + s + '</a>';
+      }).join('') + '</div>';
+    }
+    return h + warnHtml(check(who, tgt, sel.skill)) + '<div data-typed></div></div>';
+  }
+  function warnTyped() {                                  // приказ, набранный в чате руками
+    const f = field(), box = root.querySelector('[data-typed]');
+    if (!f || !box || !T) return;
+    const w = [].concat(...parseOrder(f.value).map((o) => check(o.who, o.tgt, o.skill)));
+    const h = w.length ? '<div class="mut" style="margin-top:3px">В чате:</div>' + warnHtml(w) : '';
+    if (box.innerHTML !== h) box.innerHTML = h;
+  }
+
+  // «грены 34 36; пули 38 40» → список дальностей для тех, чьё оружие неизвестно
+  const groups = () => String(GW_CONFIG.coordRanges || '').split(/[;\n]/).map((g) => [norm(g.replace(/[\d,]+/g, ' ')), (g.match(/\d+/g) || []).map(Number)]).filter((g) => g[1].length);
+  function strip(res) {                                   // линейка: кто где стоит и куда встанут входящие
+    const pts = [];
+    const add = (pos, red, lab, tip, plan) => { if (pos !== null) pts.push({ pos, red, lab, tip, plan }); };
+    const meRed = T.side === 'red';
+    T.our.forEach((f) => add(f.pos, meRed, f.num, f.name)); T.foe.forEach((f) => add(f.pos, !meRed, f.num, f.name));
+    let n = 0;
+    res.forEach((x) => { n++; add(x.pos, x.p.foe ? !meRed : meRed, n, x.p.name + ' (войдёт)', true); });
+    if (!pts.length) return '';
+    const lo = Math.min(...pts.map((p) => p.pos)) - 1, hi = Math.max(...pts.map((p) => p.pos)) + 1, W = PDA ? 360 : 900, X = (p) => Math.round((p - lo) / (hi - lo) * (W - 24)) + 12;
+    const stack = {};
+    let up = 1, s = '';
+    for (const p of pts) { const k = stack[p.pos] = (stack[p.pos] || 0) + 1; up = Math.max(up, k); p.k = k; }
+    const H = up * 15 + 16, base = H - 14;
+    s += '<line x1="6" x2="' + (W - 6) + '" y1="' + (base + 1) + '" y2="' + (base + 1) + '" stroke="#88bb88"/>';
+    const c2 = res.length && res[res.length - 1].c2 !== undefined ? res[res.length - 1].c2 : T.c;
+    for (const [c, col, lab] of c2 === T.c ? [[T.c, '#2e7d32', 'ДЦ']] : [[T.c, '#99bb99', 'был'], [c2, '#2e7d32', 'ДЦ']]) if (c !== null) s += '<line x1="' + X(c) + '" x2="' + X(c) + '" y1="2" y2="' + (base + 1) + '" stroke="' + col + '" stroke-dasharray="3 2"/><text x="' + X(c) + '" y="' + (H - 2) + '" font-size="9" fill="' + col + '" text-anchor="middle">' + lab + ' ' + sign(c) + '</text>';
+    for (const p of pts) {
+      const y = base - 6 - (p.k - 1) * 15, col = p.red ? '#b03030' : '#30449e';
+      s += '<g><title>' + esc(p.tip + ', место ' + sign(p.pos)) + '</title><circle cx="' + X(p.pos) + '" cy="' + y + '" r="7" fill="' + (p.plan ? '#fff' : col) + '" stroke="' + (p.plan ? '#2e9e3e' : col) + '"' + (p.plan ? ' stroke-width="2" stroke-dasharray="3 2"' : '') + '/><text x="' + X(p.pos) + '" y="' + (y + 3) + '" font-size="8" fill="' + (p.plan ? '#1b5e20' : '#fff') + '" text-anchor="middle" font-weight="bold">' + p.lab + '</text></g>';
+    }
+    return '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" style="display:block;margin:4px 0;max-height:' + H * 1.2 + 'px">' + s + '</svg>';
+  }
+  function planBox() {
+    const inPlan = new Set(sel.plan.map((p) => p.id));
+    const side = (x) => (T.synds.foe.includes(x.synd) && !T.synds.our.includes(x.synd) ? 'foe' : 'our');
+    const free = T.cand.filter((x) => !inPlan.has(x.id)), ours = free.filter((x) => side(x) === 'our'), foes = free.filter((x) => side(x) === 'foe');
+    const chip = (x, foe) => '<span class="bt"' + (foe ? ' style="border-color:#cc8888"' : '') + '><a data-add="' + x.id + '" title="В очередь">＋ ' + esc(x.name) + (T.rng['u' + x.id] ? ' <span class="mut">' + T.rng['u' + x.id][0] + '</span>' : '') + '</a> <a data-copy="' + esc(nick(x.name)) + '" title="Скопировать ник">⧉</a></span>';
+    let h = '<div class="bx"><div class="fl"><b>Замены</b><span class="mut">центр ' + (T.c === null ? '?' : sign(T.c)) + (T.slots.our === null ? '' : ' · осталось наших ' + T.slots.our) + (T.slots.foe === null ? '' : ', у врага ' + T.slots.foe) + '</span>';
+    if (sel.plan.filter((p) => !p.foe).length > 1) h += '<a class="bt" data-act="best" title="Переставить своих так, чтобы они вместе доставали больше врагов">Подобрать порядок</a>';
+    if (sel.plan.some((p) => !p.foe)) h += '<a class="bt x" data-act="enter">В чат</a>';
+    if (sel.plan.length) h += '<a class="bt" data-act="noplan">✕</a>';
+    h += '</div>';
+    if (ours.length) h += '<div class="fl" style="margin-top:4px"><span class="mut">Могут войти:</span>' + ours.map((x) => chip(x)).join('') + '</div>';
+    if (foes.length) h += '<div class="fl" style="margin-top:4px"><span style="color:#990000">У врага:</span>' + foes.map((x) => chip(x, 1)).join('') + '</div>';
+    if (!T.cand.length && !FIGHT) h += '<div class="mut" style="margin-top:3px">Среди наблюдателей нет тех, кто может войти</div>';
+    h += '<div class="fl" style="margin-top:4px"><input data-new placeholder="ник вручную" style="width:120px"><a class="bt" data-act="addour">＋ наш</a><a class="bt" data-act="addfoe">＋ враг</a></div>';
+    const res = simulate(sel.plan);
+    if (res.length) {
+      const opts = '<option value="">▾</option><option value="0">0 — сдвинуть ДЦ</option>' + groups().map((g) => g[1].map((r) => '<option value="' + r + '">' + esc(g[0]) + ' ' + r + '</option>').join('')).join('');
+      h += strip(res) + '<table>';
+      res.forEach((x, i) => {
+        const p = x.p, col = p.foe ? '#990000' : '#003300';
+        const who = x.hit.map((e) => (e.f && e.f.num ? '<b>' + e.f.num + '</b> ' : '') + esc(e.f ? nick(e.f.name) : 'наш') + ' ' + e.d).join(' · ');
+        h += '<tr style="border-top:1px solid #d6ead6"><td class="mut">' + (i + 1) + '</td><td style="text-align:left;color:' + col + '"><b>' + esc(nick(p.name)) + '</b>' + (p.foe ? ' (враг)' : '') + '</td>' +
+          '<td><input type="number" min="0" max="99" data-r="' + i + '" value="' + (p.r === null ? '' : p.r) + '" placeholder="дальн." style="width:52px" title="Дальность"><select data-g="' + i + '" style="width:22px" title="Выбрать из групп">' + opts + '</select></td>' +
+          '<td style="text-align:left;width:99%;white-space:normal">' + (x.pos === null ? '<span class="mut">укажи дальность</span>' : 'встанет на <b>' + sign(x.pos) + '</b>' + (x.c2 !== x.c ? ' <span class="mut">(центр ' + sign(x.c) + ' → ' + sign(x.c2) + ')</span>' : '') +
+            (p.foe ? (x.hit.length ? ' · достанет наших: ' + x.hit.length : '') : x.hit.length ? ' · <span class="ok">достанет ' + x.hit.length + ':</span> ' + who : ' · <span class="' + (+p.r ? 'bad' : 'mut') + '">никого, ближайший ' + x.near + '</span>')) + '</td>' +
+          '<td><a data-up="' + i + '" title="Раньше">▲</a> <a data-dn="' + i + '" title="Позже">▼</a> <a data-del="' + i + '" title="Убрать">✕</a></td></tr>';
+      });
+      h += '</table>';
+    }
+    return h + '</div>';
+  }
+  function lastTurn(log) {                                // кто из наших пропустил прошлый ход и кто бил не ту цель
+    if (!log.turn) return '';
+    const skip = T.our.filter((f) => (log.act[f.k] || {}).skip).map((f) => nick(f.name)), wrong = [];
+    for (const o of mem.ord) if (o.t === log.turn) {
+      const a = log.act[o.w], f = T.our.find((x) => x.k === o.w);
+      if (f && a && !a.skip && a.tgt.length && !a.tgt.includes(o.e)) { const e = T.foe.find((x) => x.k === a.tgt[0]); wrong.push(nick(f.name) + ' (' + o.n + ' → ' + (e ? e.num : '?') + ')'); }
+    }
+    if (!skip.length && !wrong.length) return '';
+    return '<div style="padding:3px 3px 0"><span class="mut">Ход ' + log.turn + ':</span>' + (skip.length ? ' <span class="bad">пропустили</span> ' + esc(skip.join(', ')) : '') + (wrong.length ? ' <span class="bad">били не туда</span> ' + esc(wrong.join(', ')) : '') + '</div>';
+  }
+
+  let pending = false;
+  function render(force) {
+    const act = document.activeElement;
+    if (!force && act && root.contains(act) && /INPUT|SELECT/.test(act.tagName)) { pending = true; return; }
+    pending = false;
+    const log = readLog();
+    T = readAll();
+    saveMem();
+    if (T.our.length + T.foe.length < 2 || !place()) { root.remove(); return; }
+    // выбывшие и уже вошедшие уходят из выбора и из очереди
+    const here = new Set(T.our.concat(T.foe).map((f) => f.id));
+    sel.who = sel.who.filter((id) => T.our.some((f) => f.id === id));
+    if (sel.tgt && !T.foe.some((f) => f.id === sel.tgt)) sel.tgt = '';
+    sel.plan = sel.plan.filter((p) => !here.has(p.id) && !T.our.concat(T.foe).some((f) => f.k === key(p.name)));
+    saveSel();
+    const cur = curTurn() || log.turn + 1, decl = FIGHT ? declared() : {};
+    let h = '<div class="gwc-h" data-act="open"><b>' + (ui.open ? '▾' : '▸') + ' Координатор</b><span>ход ' + cur + ' · центр <b>' + (T.c === null ? '?' : sign(T.c)) + '</b></span>' +
+      (ui.open ? '' : '<span>наши ' + T.our.length + ' : ' + T.foe.length + ' враги</span>') +
+      (T.fixed ? '' : '<span>наши — <a class="bt' + (T.side === 'red' ? ' x' : '') + '" data-side="red">красные</a> <a class="bt' + (T.side === 'blue' ? ' x' : '') + '" data-side="blue">синие</a></span>') +
+      (ui.open && PDA ? '<a class="bt" data-act="full">' + (ui.full ? 'кратко' : 'все столбцы') + '</a>' : '') + (mem.from > 1 ? '<span class="mut" title="Более ранних ходов на странице не было">навыки — с хода ' + mem.from + '</span>' : '') + '</div>';
+    if (ui.open) h += '<div class="gwc-b"><div class="gwc-2"><div class="wide">' + head(T.our, false, 'Наши') + table(T.our, false, cur, decl) + '</div><div class="wide">' + head(T.foe, true, 'Враги') + table(T.foe, true, cur, decl) + '</div></div>' + lastTurn(log) + orderBox() + planBox() + '</div>';
+    root.classList.toggle('full', ui.full);
+    if (root.gwHtml !== h) { root.innerHTML = root.gwHtml = h; }
+    warnTyped();
+  }
+
+  function addPlan(id, name, foe) {
+    const f = T.rng['u' + id];
+    sel.plan.push({ id, name, foe: !!foe, r: f ? f[0] : null });
+  }
+  root.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const el = ev.target.closest('[data-copy],[data-kill],[data-side],[data-skill],[data-add],[data-up],[data-dn],[data-del],[data-sort],[data-own],[data-foe],[data-act]');
+    if (!el || /INPUT|SELECT/.test(ev.target.tagName)) return;
+    ev.preventDefault();
+    const d = el.dataset, move = (i, j) => { if (j >= 0 && j < sel.plan.length) [sel.plan[i], sel.plan[j]] = [sel.plan[j], sel.plan[i]]; };
+    if (d.copy !== undefined) { copy(d.copy, el); return; }
+    if (d.kill) {
+      const e = T.foe.find((x) => x.id === d.kill);
+      sel.tgt = d.kill; sel.skill = '';
+      sel.who = T.our.filter((o) => o.type === 'snipe' && can(o, e)).slice(0, Math.ceil(e.hp / SNIPE)).map((o) => o.id);
+    } else if (d.side) { mem.side = d.side; sel.who = []; sel.tgt = ''; sel.plan = []; saveMem(); }
+    else if (d.skill) sel.skill = sel.skill === d.skill ? '' : d.skill;
+    else if (d.add) {
+      const x = T.cand.find((c) => c.id === d.add);
+      if (x) addPlan(x.id, x.name, T.synds.foe.includes(x.synd) && !T.synds.our.includes(x.synd));
+    } else if (d.up) move(+d.up, +d.up - 1);
+    else if (d.dn) move(+d.dn, +d.dn + 1);
+    else if (d.del) sel.plan.splice(+d.del, 1);
+    else if (d.sort) { ui.sort = d.sort; jset(UI, ui); }
+    else if (d.own) { const i = sel.who.indexOf(d.own); if (i < 0) sel.who.push(d.own); else sel.who.splice(i, 1); }
+    else if (d.foe) sel.tgt = sel.tgt === d.foe ? '' : d.foe;
+    else if (d.act === 'open' || d.act === 'full') { ui[d.act] = !ui[d.act]; jset(UI, ui); }
+    else if (d.act === 'clear') { sel.who = []; sel.tgt = ''; sel.skill = ''; }
+    else if (d.act === 'chat') { toChat(orderText()); sel.who = []; sel.tgt = ''; sel.skill = ''; }
+    else if (d.act === 'best') sel.plan = bestOrder(sel.plan);
+    else if (d.act === 'noplan') sel.plan = [];
+    else if (d.act === 'enter') { const f = field(); if (f && norm(f.value).startsWith(PFX)) f.value = ''; toChat(sel.plan.filter((p) => !p.foe).map((p) => nick(p.name)).join(' ') + ' вход'); }
+    else if (d.act === 'addour' || d.act === 'addfoe') {
+      const n = norm((root.querySelector('[data-new]') || {}).value);
+      if (n) { const x = T.cand.find((c) => key(c.name) === key(n)); addPlan(x ? x.id : 'n' + key(n), x ? x.name : n, d.act === 'addfoe'); }
+    }
+    saveSel();
+    render(true);
+  });
+  root.addEventListener('change', (ev) => {
+    const d = ev.target.dataset, i = d.r !== undefined ? +d.r : d.g !== undefined ? +d.g : -1;
+    if (i < 0 || !sel.plan[i]) return;
+    const v = ev.target.value.trim();
+    if (d.g !== undefined && v === '') return;
+    sel.plan[i].r = v === '' ? null : Math.max(0, Math.min(99, +v || 0));
+    saveSel();
+    render(true);
+  });
+  root.addEventListener('keydown', (ev) => { ev.stopPropagation(); if (ev.key === 'Enter' && ev.target.dataset.new !== undefined) { ev.preventDefault(); root.querySelector('[data-act="addour"]').click(); } });
+  root.addEventListener('focusout', () => setTimeout(() => { if (pending) render(); }, 0));
+
+  render();
+  gwOnDom(() => render(), 200);
+})();
+
+// ======================================================================
 // 15. Панель настроек скрипта (не отключается)
 // ======================================================================
 // Ссылка «Настройки скрипта» — сразу под «Личные настройки»: в меню главной страницы,
@@ -4216,7 +4920,10 @@ var GW_WRANGE = (function () {
       ['mercsWarList', 'Список боёв: подсветка по уровню и закрытых для наёмников'],
       ['npcTargets', 'Меню цели NPC: расстояние, HP и тип оружия врага'],
       ['bleedMark', 'Подсветка врагов под кровотечением'],
+      ['rageMark', 'Ярость: подсветка бойцов, у которых меньше половины HP'],
+      ['dynCenter', 'Синд. бои: динамический центр — кого достанешь при входе на замену'],
       ['myCardTop', 'ПК: своя карточка первой в списке союзников'],
+      ['dcCoord', 'Режим координатора: сводка по командам, сбор приказа, замены (плашки наёмников и «при входе» скрыты)'],
     ]],
     ['Операции', [
       ['opsStats', 'Статистика: опыт, AP, Гб, экономический опыт'],
@@ -4238,10 +4945,8 @@ var GW_WRANGE = (function () {
     ]],
     ['Прочее', [
       ['outlandColors', 'Outland: подсветка лута и покемонов (цвета — на странице Outland)'],
-      ['dynCenter', 'Синд. бои: динамический центр — кого достанешь при входе на замену'],
       ['basePutReverse', 'База синдиката: список «положить» в обратном порядке'],
       ['baseStoreTop', 'База синдиката: «Положить / Вернуть» над списком склада'],
-      ['dcCoord', 'Динамический центр для координатора: кого достанут наши с дальностями из «Параметров»'],
       ['bunkerNoSynd', 'Outland: у бункера «позвать синдикат» по умолчанию снята'],
       ['npcGear', 'Свой NPC: шестерёнка со ссылкой на его настройки'],
       ['navCharge', 'Навигатор: время до полной зарядки (главная и Outland)'],
@@ -4261,6 +4966,9 @@ var GW_WRANGE = (function () {
     ['navRate', 'Зарядка навигатора, ед. в минуту', 'number'],
     ['weaponRange', 'Дальность своего оружия (0 — определять самому)', 'number'],
     ['coordRanges', 'Координатору: дальности (группа числа; группа числа)', 'text'],
+    ['coordTarget', 'Координатору: цель в приказе', ['номер', 'номер и ник']],
+    ['coordPrefix', 'Координатору: начало приказа в чате', 'text'],
+    ['sniperDmg', 'Координатору: урон снайпера за ход («добить»)', 'number'],
     ['rentWatch', 'Напоминать вернуть (через запятую)', 'list'],
   ];
 
