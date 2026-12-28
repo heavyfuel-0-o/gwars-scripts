@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      5.5
+// @version      5.6
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата; 11) ярость и режим координатора в бою
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -1277,112 +1277,6 @@ var gwOnDom = (function () {
 })();
 
 // ======================================================================
-// 4. Бой: в меню выбора цели своего NPC показываем расстояние от NPC до врага
-//    и HP врага (текущее/максимальное)
-// ======================================================================
-(function () {
-  'use strict';
-  if (!GW_SETTINGS.npcTargets) return;
-  if (!/^\/(b0\/b\.php|warlog\.php)/.test(location.pathname)) return;
-
-  // Карточка бойца: ближайший предок ссылки userheader, где есть «HP:», но нет других бойцов
-  let cardCache = null; // на время одного прохода enhance(): карточку каждого бойца ищем один раз
-  function cardsOf(uid) {
-    if (cardCache && cardCache.has(uid)) return cardCache.get(uid);
-    const out = [];
-    for (const a of document.querySelectorAll('[id="userheader' + uid + '"]')) {
-      let el = a.parentNode;
-      while (el && el !== document.body) {
-        if (el.querySelectorAll('[id^="userheader"]').length > 1) break;
-        if (/HP:\s*\d/.test(el.innerHTML)) { out.push(el); break; }
-        el = el.parentNode;
-      }
-    }
-    if (cardCache) cardCache.set(uid, out);
-    return out;
-  }
-
-  // HP бойцов берём из их карточек в списках команд: «HP: 1601/2042»
-  function hpOf(uid) {
-    for (const card of cardsOf(uid)) {
-      const m = card.innerHTML.match(/HP:\s*(\d+)\s*\/\s*(\d+)/); // innerHTML: после числа идёт <br>
-      if (m) return m[1] + '/' + m[2];
-    }
-    return '';
-  }
-
-  // Расстояние до бойца от тебя (иконка «Расстояние до персонажа»)
-  function distOf(uid) {
-    for (const card of cardsOf(uid)) {
-      const img = card.querySelector('img[title="Расстояние до персонажа"]');
-      const td = img && img.closest('td') && img.closest('td').nextElementSibling;
-      if (!td) continue;
-      const v = parseInt(td.textContent.replace(/[–—−]/g, '-').replace(/[^\d-]/g, ''), 10);
-      if (!isNaN(v)) return v;
-    }
-    return NaN;
-  }
-
-  // Иконка типа оружия врага (автомат, снайперка, пулемёт…).
-  // Сначала — из твоего меню выбора цели (там у каждой цели своя иконка),
-  // иначе — из карточки бойца: первая иконка навыка, кроме гранаты и «уровня владения вашим оружием».
-  function weaponIconOf(uid) {
-    const sel = document.querySelector('#tr_selector_' + uid + ' img[src*="skill_combat_"]');
-    if (sel) return sel.getAttribute('src');
-    for (const card of cardsOf(uid)) {
-      for (const img of card.querySelectorAll('img[src*="skill_combat_"]')) {
-        const src = img.getAttribute('src');
-        if (/grenade/.test(src) || /владения/.test(img.getAttribute('title') || '')) continue;
-        return src;
-      }
-    }
-    return '';
-  }
-
-  function enhance() {
-    const links = document.querySelectorAll('a[onclick*="sw=target2&tuid="]:not([data-gw])');
-    if (!links.length) return;
-    cardCache = new Map();
-    for (const link of links) {
-      link.setAttribute('data-gw', '1');
-      const on = link.getAttribute('onclick');
-      const tuid = (on.match(/tuid=(\d+)/) || [])[1];
-      const npc = (on.match(/npcuid=(\d+)/) || [])[1];
-      if (!tuid || tuid === '0') continue;
-      const tr = link.closest('tr');
-      if (!tr) continue;
-
-      // Игра кладёт расстояние NPC→цель в закомментированную ячейку: <!-- td>(33)</td -->
-      let dist = '';
-      for (const n of tr.childNodes) {
-        if (n.nodeType === 8) {
-          const m = n.data.match(/\((\d+)\)/);
-          if (m) { dist = m[1]; break; }
-        }
-      }
-      if (!dist && npc) { // запасной вариант: считаем по расстояниям от тебя
-        const d = Math.abs(distOf(tuid) - distOf(npc));
-        if (!isNaN(d)) dist = String(d);
-      }
-
-      const td = document.createElement('td');
-      td.style.cssText = 'font-size:8pt;white-space:nowrap;padding-left:5px;';
-      const hp = hpOf(tuid);
-      const icon = weaponIconOf(tuid);
-      td.innerHTML = (icon ? '<img src="' + icon.replace(/"/g, '') + '" width=14 height=14 style="vertical-align:-3px;margin-right:4px;">' : '') +
-                     (dist ? '<b>' + dist + '</b>' : '') +
-                     (hp ? ' <span class=opsm style="color:#669966">' + hp + '</span>' : '');
-      tr.appendChild(td);
-    }
-    cardCache = null;
-  }
-
-  enhance();
-  // Меню цели перегружается при каждом переключении режима NPC
-  gwOnDom(enhance, 50);
-})();
-
-// ======================================================================
 // 21. Дальность своего оружия (для динамического центра)
 // ======================================================================
 // Какое оружие в руках — по открытым страницам: шапка на ПК, «Вооружение», своя страница персонажа.
@@ -1785,6 +1679,11 @@ var GW_BT = (function () {
     // мобильный «Участники» под логом — те же бойцы вторым списком
     for (const a of document.querySelectorAll('div[data-comment="pdacells"] a[id^="userheader"]')) flame(a.parentNode, rage[a.id.replace('userheader', '')], 'gwragef', a.nextSibling);
     for (const el of document.querySelectorAll('[id^="a_selector_"]')) flame(el.parentNode, rage[el.id.replace('a_selector_', '')], 'gwragef', el.nextSibling);
+    for (const a of document.querySelectorAll('a[onclick*="sw=target2&tuid="]')) {      // меню цели NPC
+      const on = !!rage[(/tuid=(\d+)/.exec(a.getAttribute('onclick')) || [])[1]], tr = a.closest('tr');
+      if (tr && tr.classList.contains('gwrage') !== on) tr.classList.toggle('gwrage', on);
+      flame(a.parentNode, on, 'gwragef', a.nextSibling);
+    }
     for (const img of document.querySelectorAll('div[data-comment="basic_tactical"] img[title]')) {
       const k = GW_BT.norm(img.getAttribute('title'));
       if (k in names) flame(img.parentNode, names[k], 'gwragem');
@@ -1792,6 +1691,127 @@ var GW_BT = (function () {
   }
   paint();
   gwOnDom(paint, 0);
+})();
+
+// ======================================================================
+// 4. Бой: в меню выбора цели своего NPC показываем расстояние от NPC до врага
+//    и HP врага (текущее/максимальное). Кого NPC не достаёт, те бледные, рядом — скольких шагов не хватает.
+//    Стоит после части 27: дальность оружия NPC берём из общего разбора карточек.
+// ======================================================================
+(function () {
+  'use strict';
+  if (!GW_SETTINGS.npcTargets) return;
+  if (!/^\/(b0\/b\.php|warlog\.php)/.test(location.pathname)) return;
+
+  // Карточка бойца: ближайший предок ссылки userheader, где есть «HP:», но нет других бойцов
+  let cardCache = null; // на время одного прохода enhance(): карточку каждого бойца ищем один раз
+  function cardsOf(uid) {
+    if (cardCache && cardCache.has(uid)) return cardCache.get(uid);
+    const out = [];
+    for (const a of document.querySelectorAll('[id="userheader' + uid + '"]')) {
+      let el = a.parentNode;
+      while (el && el !== document.body) {
+        if (el.querySelectorAll('[id^="userheader"]').length > 1) break;
+        if (/HP:\s*\d/.test(el.innerHTML)) { out.push(el); break; }
+        el = el.parentNode;
+      }
+    }
+    if (cardCache) cardCache.set(uid, out);
+    return out;
+  }
+
+  // HP бойцов берём из их карточек в списках команд: «HP: 1601/2042»
+  function hpOf(uid) {
+    for (const card of cardsOf(uid)) {
+      const m = card.innerHTML.match(/HP:\s*(\d+)\s*\/\s*(\d+)/); // innerHTML: после числа идёт <br>
+      if (m) return m[1] + '/' + m[2];
+    }
+    return '';
+  }
+
+  // Расстояние до бойца от тебя (иконка «Расстояние до персонажа»)
+  function distOf(uid) {
+    for (const card of cardsOf(uid)) {
+      const img = card.querySelector('img[title="Расстояние до персонажа"]');
+      const td = img && img.closest('td') && img.closest('td').nextElementSibling;
+      if (!td) continue;
+      const v = parseInt(td.textContent.replace(/[–—−]/g, '-').replace(/[^\d-]/g, ''), 10);
+      if (!isNaN(v)) return v;
+    }
+    return NaN;
+  }
+
+  // Иконка типа оружия врага (автомат, снайперка, пулемёт…).
+  // Сначала — из твоего меню выбора цели (там у каждой цели своя иконка),
+  // иначе — из карточки бойца: первая иконка навыка, кроме гранаты и «уровня владения вашим оружием».
+  function weaponIconOf(uid) {
+    const sel = document.querySelector('#tr_selector_' + uid + ' img[src*="skill_combat_"]');
+    if (sel) return sel.getAttribute('src');
+    for (const card of cardsOf(uid)) {
+      for (const img of card.querySelectorAll('img[src*="skill_combat_"]')) {
+        const src = img.getAttribute('src');
+        if (/grenade/.test(src) || /владения/.test(img.getAttribute('title') || '')) continue;
+        return src;
+      }
+    }
+    return '';
+  }
+
+  // Докуда достаёт NPC: наибольшая дальность того, что у него в руках; null — оружие не распознали
+  function reachOf(uid) {
+    for (const box of GW_BT.boxes()) for (const [a, el] of GW_BT.cards(box)) if (a.id === 'userheader' + uid) return GW_BT.read(a, el).reach;
+    return null;
+  }
+
+  function enhance() {
+    const links = document.querySelectorAll('a[onclick*="sw=target2&tuid="]:not([data-gw])');
+    if (!links.length) return;
+    cardCache = new Map();
+    const reach = {};
+    for (const link of links) {
+      link.setAttribute('data-gw', '1');
+      const on = link.getAttribute('onclick');
+      const tuid = (on.match(/tuid=(\d+)/) || [])[1];
+      const npc = (on.match(/npcuid=(\d+)/) || [])[1];
+      if (!tuid || tuid === '0') continue;
+      const tr = link.closest('tr');
+      if (!tr) continue;
+
+      // Игра кладёт расстояние NPC→цель в закомментированную ячейку: <!-- td>(33)</td -->
+      let dist = '';
+      for (const n of tr.childNodes) {
+        if (n.nodeType === 8) {
+          const m = n.data.match(/\((\d+)\)/);
+          if (m) { dist = m[1]; break; }
+        }
+      }
+      if (!dist && npc) { // запасной вариант: считаем по расстояниям от тебя
+        const d = Math.abs(distOf(tuid) - distOf(npc));
+        if (!isNaN(d)) dist = String(d);
+      }
+
+      if (npc && !(npc in reach)) reach[npc] = reachOf(npc);
+      const lack = dist && reach[npc] ? +dist - reach[npc] : 0;   // выстрел раньше шага: считаем по нынешнему расстоянию
+
+      const td = document.createElement('td');
+      td.style.cssText = 'font-size:8pt;white-space:nowrap;padding-left:5px;';
+      const hp = hpOf(tuid);
+      const icon = weaponIconOf(tuid);
+      td.innerHTML = (icon ? '<img src="' + icon.replace(/"/g, '') + '" width=14 height=14 style="vertical-align:-3px;margin-right:4px;">' : '') +
+                     (dist ? '<b>' + dist + '</b>' : '') + (lack > 0 ? ' <span style="color:#cc0000">−' + lack + '</span>' : '') +
+                     (hp ? ' <span class=opsm style="color:#669966">' + hp + '</span>' : '');
+      tr.appendChild(td);
+      if (lack > 0) {
+        tr.style.opacity = '.45';
+        tr.title = 'NPC не достаёт: до цели ' + dist + ', дальность оружия ' + reach[npc];
+      }
+    }
+    cardCache = null;
+  }
+
+  enhance();
+  // Меню цели перегружается при каждом переключении режима NPC
+  gwOnDom(enhance, 50);
 })();
 
 // ======================================================================
@@ -5165,7 +5185,7 @@ var GW_BLEED = (function () {
       ['mercsButton', 'Кнопка «закрыть наймов» в боях синдиката'],
       ['mercsLog', 'Наёмники открыты / закрыты — плашки в логе боя'],
       ['mercsWarList', 'Список боёв: подсветка по уровню и закрытых для наёмников'],
-      ['npcTargets', 'Меню цели NPC: расстояние, HP и тип оружия врага'],
+      ['npcTargets', 'Меню цели NPC: расстояние, HP и тип оружия врага; кого NPC не достаёт — бледные'],
       ['bleedMark', 'Подсветка врагов под кровотечением'],
       ['rageMark', 'Ярость: подсветка бойцов, у которых меньше половины HP'],
       ['dynCenter', 'Синд. бои: динамический центр — кого достанешь при входе на замену'],
