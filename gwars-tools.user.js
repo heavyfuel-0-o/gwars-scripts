@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      5.6
+// @version      5.7
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата; 11) ярость и режим координатора в бою
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -36,6 +36,8 @@ var GW_SETTINGS = {
   extLinks:     true,  // 12. ссылки: статистика лотереи (gwmod.ru), графики профессий и синд. опыта
   myCardTop: true, // 26. Бой (ПК): своя карточка — первая в списке своей команды
   shopFav: true, // 25. Магазины (гос., EUN, синдиката): избранные предметы ★ — наверху отдела
+  shopDescMob: true, // 25а. Магазины, мобильная версия: описания предметов свёрнуты, открываются по ⓘ у названия
+  shopDescPc: false, // 25а. То же на ПК
   outlandJob: true, // 24. Работа: строка в Outland (зарплата, конец работы) и список работников на мобильной
   basePutReverse: true, // 23. База синдиката: список «Вы можете положить» в обратном порядке
   baseStoreTop: true, // 22. База синдиката: «Положить / Вернуть» сразу под заголовком «Склад базы»
@@ -4482,6 +4484,63 @@ var GW_BLEED = (function () {
 })();
 
 // ======================================================================
+// 25а. Магазины: описания предметов свёрнуты
+// ======================================================================
+// Прячем только блок «Описание:», характеристики и кнопки остаются. Нажатие на ⓘ у названия показывает описание одного предмета.
+// У телефона и ПК отдельные галочки: настройки могут синхронизироваться между устройствами, а нужны на них разные.
+(function () {
+  'use strict';
+  if (!/^\/s?shopc?\.php$/.test(location.pathname)) return;
+  if (!(document.getElementById('pdanavybar') ? GW_SETTINGS.shopDescMob : GW_SETTINGS.shopDescPc)) return;
+  const main = (tr) => tr && [...tr.querySelectorAll('td > b')].some((b) => /^(Стоимость|Вес):$/.test(b.textContent.trim()));
+  const desc = (tr) => [...tr.querySelectorAll('td > b')].some((b) => b.textContent.trim() === 'Описание:');
+  function headOf(b) {                                    // название предмета, к которому относится описание
+    for (let tr = b.closest('tr'); tr; tr = tr.parentNode.closest('tr')) {
+      let row = tr;                                       // между ценой и описанием бывает строка с бонусами (мобильная)
+      for (let i = 0; row && !main(row); i++) row = i < 4 && (row === tr || !desc(row)) ? row.previousElementSibling : null;
+      const top = row && row.previousElementSibling;
+      const head = top && (top.querySelector('a[itemtype]') || top.querySelector('b'));
+      if (head) return head;
+    }
+    return null;
+  }
+  let n = 0;
+  for (const b of [...document.querySelectorAll('td > b')]) {
+    if (b.textContent.trim() !== 'Описание:') continue;
+    const head = headOf(b);
+    if (!head) continue;                                  // не нашли, куда поставить ⓘ, — не прячем
+    // Описание — текст до первой ссылки, кнопки или другого жирного заголовка
+    const part = [b];
+    for (let x = b.nextSibling; x && !(x.nodeType === 1 && !/^(BR|I|U)$/.test(x.tagName)) && !(x.nodeType === 3 && /^\s*\[/.test(x.data)); x = x.nextSibling) part.push(x);
+    const td = b.parentNode;
+    let box = td.parentNode;                              // мобильная: у описания своя строка — прячем её целиком
+    if (box.cells.length !== 1 || [...td.childNodes].some((x) => !part.includes(x) && (x.nodeType === 1 || (x.data || '').trim()))) {
+      box = document.createElement('div');
+      b.before(box);
+      box.append(...part);
+    }
+    box.style.display = 'none';
+    const t = document.createElement('span');
+    t.className = 'gw-shop-info';
+    t.setAttribute('role', 'button');
+    t.tabIndex = 0;
+    t.textContent = 'ⓘ';
+    t.style.cssText = 'display:inline-block;cursor:pointer;font:16px/22px arial,sans-serif;padding:3px 10px;margin:-3px 0;vertical-align:middle;color:#7a9a7a;user-select:none;-webkit-user-select:none';
+    const paint = () => { const on = box.style.display !== 'none'; t.title = on ? 'Скрыть описание' : 'Показать описание'; t.style.color = on ? '#003300' : '#7a9a7a'; t.setAttribute('aria-expanded', String(on)); };
+    const toggle = (e) => { e.preventDefault(); e.stopPropagation(); box.style.display = box.style.display === 'none' ? '' : 'none'; paint(); };
+    t.addEventListener('click', toggle);
+    t.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') toggle(e); });
+    paint();
+    head.after(t);
+    n++;
+  }
+  if (n && location.hash.length > 1) {                    // пришли по ссылке на предмет: страница стала короче
+    const a = document.getElementsByName(decodeURIComponent(location.hash.slice(1)))[0];
+    if (a) a.scrollIntoView();
+  }
+})();
+
+// ======================================================================
 // 26. Бой (ПК): своя карточка — первая в списке союзников
 // ======================================================================
 // На мобильной игра и сама ставит тебя первым, а на ПК ты стоишь среди остальных по номеру.
@@ -5208,6 +5267,8 @@ var GW_BLEED = (function () {
       ['resSort', 'Ресурсы: свой сектор и соседние — наверх'],
       ['itemsIsland', 'Предметы: фильтр по острову'],
       ['shopFav', 'Магазины: звёздочка у предмета — избранные наверху отдела'],
+      ['shopDescMob', 'Магазины на телефоне: скрыть описания предметов (показать — ⓘ у названия)'],
+      ['shopDescPc', 'Магазины на ПК: скрыть описания предметов'],
       ['moneyHint', 'Поля сумм: подсказка «1 250 000»'],
     ]],
     ['Прочее', [
