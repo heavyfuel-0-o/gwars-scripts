@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      5.71
+// @version      5.72
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата; 11) ярость и режим координатора в бою
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -48,7 +48,7 @@ var GW_SETTINGS = {
   npcGear: true, // 19. Шестерёнка-ссылка на настройки своего NPC на его странице
   navCharge: true, // 18. Время до полной зарядки навигатора (главная и Outland)
   outlandSpace: true, // 17. Outland: выход из итога боя на карту по пробелу (ПК)
-  moveGolf: true, // 16а. В пути (map.move.php): ссылка на гольф в списке «Во время движения доступны»
+  moveGolf: true, // 16а. В пути (map.move.php, map.moving.php): ссылка на гольф в списке «Во время движения доступны»
   outlandFights: true, // 16. Outland: счётчик боёв без навигатора за сутки (красный с 1000)
   outlandColors: true, // 14. Outland: подсветка лута и покемонов, настройки — ссылка «⚙ Подсветка» под галочками внизу
   mercsLog:     true,  // 5. плашки «наёмники открыты / закрыты» в логе боя (warlog.php)
@@ -4001,7 +4001,7 @@ var GW_BLEED = (function () {
 // На странице «Вы находитесь в пути» есть список «Во время движения доступны» — добавляем в него гольф.
 (function () {
   'use strict';
-  if (!GW_SETTINGS.moveGolf || location.pathname !== '/map.move.php') return;
+  if (!GW_SETTINGS.moveGolf || !/^\/map\b/.test(location.pathname)) return;   // адрес бывает разный: map.move.php, map.moving.php
   const head = [...document.querySelectorAll('td')].find((td) => !td.querySelector('td') && /Во время движения доступны/.test(td.textContent));
   const table = head && head.closest('table');
   if (!table || table.querySelector('a[href*="golf.php"]')) return;
