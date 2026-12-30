@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      5.74
+// @version      5.75
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата; 11) ярость и режим координатора в бою
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -4727,6 +4727,11 @@ gwPart('Магазины: описания предметов свёрнуты',
     }
     return null;
   }
+  // Значок рисуем сами: символ ⓘ каждая система показывает своим шрифтом, в Windows — тонким и крупнее текста.
+  // Контур — описание скрыто, залитый кружок — открыто.
+  const PDA = !!document.getElementById('pdanavybar'), SIZE = PDA ? 16 : 14;
+  const icon = (on) => '<svg width="' + SIZE + '" height="' + SIZE + '" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="6.5" fill="' + (on ? '#2e8f36' : 'none') + '" stroke="#2e8f36"/>' +
+    '<path d="M6 3h2v2H6zM6 6h2v5H6z" fill="' + (on ? '#ffffff' : '#2e8f36') + '"/></svg>';
   let n = 0;
   for (const b of [...document.querySelectorAll('td > b')]) {
     if (b.textContent.trim() !== 'Описание:') continue;
@@ -4747,9 +4752,8 @@ gwPart('Магазины: описания предметов свёрнуты',
     t.className = 'gw-shop-info';
     t.setAttribute('role', 'button');
     t.tabIndex = 0;
-    t.textContent = 'ⓘ';
-    t.style.cssText = 'display:inline-block;cursor:pointer;font:16px/22px arial,sans-serif;padding:3px 10px;margin:-3px 0;vertical-align:middle;color:#7a9a7a;user-select:none;-webkit-user-select:none';
-    const paint = () => { const on = box.style.display !== 'none'; t.title = on ? 'Скрыть описание' : 'Показать описание'; t.style.color = on ? '#003300' : '#7a9a7a'; t.setAttribute('aria-expanded', String(on)); };
+    t.style.cssText = 'display:inline-block;cursor:pointer;line-height:0;vertical-align:middle;user-select:none;-webkit-user-select:none;' + (PDA ? 'padding:7px 10px;margin:-7px 0' : 'padding:4px 6px;margin:-4px 0 -4px 2px');
+    const paint = () => { const on = box.style.display !== 'none'; t.title = on ? 'Скрыть описание' : 'Показать описание'; t.innerHTML = icon(on); t.setAttribute('aria-expanded', String(on)); };
     const toggle = (e) => { e.preventDefault(); e.stopPropagation(); box.style.display = box.style.display === 'none' ? '' : 'none'; paint(); };
     t.addEventListener('click', toggle);
     t.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') toggle(e); });
