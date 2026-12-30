@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      5.7
+// @version      5.71
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата; 11) ярость и режим координатора в бою
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -48,6 +48,7 @@ var GW_SETTINGS = {
   npcGear: true, // 19. Шестерёнка-ссылка на настройки своего NPC на его странице
   navCharge: true, // 18. Время до полной зарядки навигатора (главная и Outland)
   outlandSpace: true, // 17. Outland: выход из итога боя на карту по пробелу (ПК)
+  moveGolf: true, // 16а. В пути (map.move.php): ссылка на гольф в списке «Во время движения доступны»
   outlandFights: true, // 16. Outland: счётчик боёв без навигатора за сутки (красный с 1000)
   outlandColors: true, // 14. Outland: подсветка лута и покемонов, настройки — ссылка «⚙ Подсветка» под галочками внизу
   mercsLog:     true,  // 5. плашки «наёмники открыты / закрыты» в логе боя (warlog.php)
@@ -3869,13 +3870,16 @@ var GW_BLEED = (function () {
 // Бои навигатора не считаем: в строке начала боя у них «(Бой в секторе …, навигатор)»,
 // а ещё игра показывает их списком на странице Outland — эти номера тоже запоминаем.
 // Строка «Ручных боёв за сутки: N / 1000» — над «Предметов с собой», с 1000 — красная.
+// Ниже — «Убито покемонов: одиночных, двойных, тройных»: сколько таких групп побеждено за те же сутки. Сколько их было,
+// берём из строки начала боя («A [Superb], B [Superb] vs …»); проигранные бои сюда не входят.
 // Сутки — по серверному времени (UTC+3). Хранится в localStorage gw_ofights_<ID>, у каждого персонажа свой.
 (function () {
   'use strict';
   if (!GW_SETTINGS.outlandFights) return;
   const path = location.pathname;
   const isWalk = /^\/walk(\.\w+)?\.php$/.test(path);
-  if (!isWalk && path !== '/warlog.php') return;
+  const isFight = /^\/b\d*\/b\.php$/.test(path);
+  if (!isWalk && !isFight && path !== '/warlog.php') return;
   const KEY = 'gw_ofights' + (GW_ME.id ? '_' + GW_ME.id : '');
   const LIMIT = 1000;
   const today = () => new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
@@ -3883,15 +3887,53 @@ var GW_BLEED = (function () {
     let s = null;
     try { s = JSON.parse(localStorage.getItem(KEY)); } catch (e) {}
     s = s && typeof s === 'object' ? s : {};
-    if (s.day !== today()) { s.day = today(); s.n = 0; s.bids = {}; }   // новые сутки
+    if (s.day !== today()) { s.day = today(); s.n = 0; s.bids = {}; s.k = {}; }   // новые сутки
     s.bids = s.bids || {};
     s.nav = s.nav || {};
+    s.k = s.k || {};                                   // побеждённые группы: {1: одиночных, 2: двойных, 3: тройных}
     return s;
   }
   function save(s) {
     const ids = Object.keys(s.nav);                    // бои навигатора — только последние 500
     if (ids.length > 500) ids.sort((a, b) => s.nav[a] - s.nav[b]).slice(0, ids.length - 500).forEach((k) => delete s.nav[k]);
     try { localStorage.setItem(KEY, JSON.stringify(s)); } catch (e) {}
+  }
+
+  // Покемона узнаём по пометке после ника: «Saagsund [Superb]» (у людей там уровень, у NPC — [NPC]).
+  const TAG = /\s\[(?!NPC\])[^\]\d][^\]]*\]/;
+  // Сколько покемонов в строке «начался бой A [Superb], A [Superb] vs …»; ники бывают одинаковые, поэтому считаем все
+  function inStart() {
+    const m = /начался бой\s+([\s\S]{1,800}?)\(Бой в секторе/.exec(document.body.textContent);
+    const side = m && m[1].split(/\s+vs\s+/).find((x) => TAG.test(x));
+    return side ? side.split(/,\s+/).filter((x) => x.trim()).length : 0;
+  }
+  // Сколько покемонов побеждено; 0 — проиграли, ничья или это не покемоны
+  function killed(seen) {
+    const win = /Победа за\s+([^!\n]{0,400})!/.exec(document.body.textContent);
+    if (!win || TAG.test(' ' + win[1])) return 0;
+    // строки начала на странице может не быть — тогда то, что запомнили в бою, иначе число строк о гибели
+    return inStart() || seen || [...document.querySelectorAll('.warlog_deathline')].filter((x) => TAG.test(x.textContent)).length;
+  }
+
+  // сам бой: запомнить, сколько покемонов вышло
+  if (isFight) {
+    const bid = (location.search.match(/[?&]bid=(\d+)/) || [])[1];
+    let done = !bid;
+    const look = () => {
+      const n = done ? 0 : inStart();
+      if (!n) return;
+      done = true;
+      const s = load();
+      s.g = s.g || {};
+      if (s.g[bid] === n) return;
+      const old = Object.keys(s.g);
+      if (old.length > 20) old.sort((a, b) => a - b).slice(0, old.length - 20).forEach((k) => delete s.g[k]);
+      s.g[bid] = n;
+      save(s);
+    };
+    look();
+    if (!done) gwOnDom(look, 300);
+    return;
   }
 
   // итог боя
@@ -3903,11 +3945,14 @@ var GW_BLEED = (function () {
     const end = /Бой окончен\s+(\d\d)\.(\d\d)\.(\d\d)/.exec(document.body.textContent);
     if (!back || !end) return;                         // бой не в Outland или ещё идёт
     const s = load();
-    if (s.bids[bid] || s.nav[bid]) return;             // уже засчитан или бой навигатора
+    if (s.bids[bid] === 2 || s.nav[bid]) return;       // уже засчитан или бой навигатора
     // у боёв навигатора в строке начала: «(Бой в секторе South Normand, навигатор)»
     if (/\(Бой в секторе[^)]*,\s*навигатор\)/.test(document.body.textContent)) { s.nav[bid] = Date.now(); save(s); return; }
     if ('20' + end[3] + '-' + end[2] + '-' + end[1] !== s.day) return;
-    s.bids[bid] = 1; s.n++;
+    if (!s.bids[bid]) s.n++;                           // 1 — засчитан версией, которая покемонов ещё не считала
+    s.bids[bid] = 2;
+    const k = Math.min(killed((s.g || {})[bid]), 3);
+    if (k) s.k[k] = (s.k[k] || 0) + 1;
     save(s);
     return;
   }
@@ -3935,10 +3980,38 @@ var GW_BLEED = (function () {
     line.append(b);
     if (s.n >= LIMIT) line.style.cssText = 'color:#fff;background:#cc0000;padding:1px 4px;border-radius:3px;font-weight:bold';
     node.parentNode.insertBefore(line, node);
-    line.after(document.createElement('br'));
+    const kill = document.createElement('span');
+    kill.id = 'gwokills';
+    kill.title = 'Побеждённые группы покемонов в боях без навигатора за те же сутки';
+    kill.append('Убито покемонов: ');
+    [[1, 'одиночных'], [2, 'двойных'], [3, 'тройных']].forEach(([k, name], i) => {
+      const x = document.createElement('b');
+      x.textContent = s.k[k] || 0;
+      kill.append((i ? ', ' : '') + name + ' ', x);
+    });
+    line.after(document.createElement('br'), kill, document.createElement('br'));
   }
   run();
   gwOnDom(run, 0);   // после шага страница рисуется заново
+})();
+
+// ======================================================================
+// 16а. В пути: ссылка на гольф
+// ======================================================================
+// На странице «Вы находитесь в пути» есть список «Во время движения доступны» — добавляем в него гольф.
+(function () {
+  'use strict';
+  if (!GW_SETTINGS.moveGolf || location.pathname !== '/map.move.php') return;
+  const head = [...document.querySelectorAll('td')].find((td) => !td.querySelector('td') && /Во время движения доступны/.test(td.textContent));
+  const table = head && head.closest('table');
+  if (!table || table.querySelector('a[href*="golf.php"]')) return;
+  const last = table.rows[table.rows.length - 1], tr = last.cloneNode(false), td = document.createElement('td'), a = document.createElement('a');
+  td.className = last.cells[0] && last.cells[0].className === 'greengreenbg' ? 'greenlightbg' : 'greengreenbg';
+  a.href = '/golf.php';
+  a.textContent = 'Гольф';
+  td.append('\u00a0\u00a0', a);
+  tr.append(td);
+  last.after(tr);
 })();
 
 // ======================================================================
@@ -5280,6 +5353,7 @@ var GW_BLEED = (function () {
       ['navCharge', 'Навигатор: время до полной зарядки (главная и Outland)'],
       ['outlandSpace', 'Outland: пробел на итоге боя — вернуться на карту (ПК)'],
       ['outlandJob', 'Работа: строка в Outland (зарплата, конец) и список работников на мобильной'],
+      ['moveGolf', 'В пути: ссылка на гольф в списке доступного'],
       ['outlandFights', 'Outland: счётчик боёв без навигатора за сутки (красный с 1000)'],
       ['chatScroll', 'Чат: кнопка вкл/выкл автопрокрутки'],
       ['extLinks', 'Ссылки: статистика лотереи, графики профессий и синд. опыта'],
