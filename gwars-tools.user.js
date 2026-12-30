@@ -2,18 +2,95 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      5.72
+// @version      5.73
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата; 11) ярость и режим координатора в бою
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
 // @updateURL    https://raw.githubusercontent.com/heavyfuel-0-o/gwars-scripts/main/gwars-tools.user.js
 // @downloadURL  https://raw.githubusercontent.com/heavyfuel-0-o/gwars-scripts/main/gwars-tools.user.js
 // @run-at       document-idle
+// @noframes
 // @grant        none
 // ==/UserScript==
 
 // Независимые части; каждая срабатывает только на своих страницах.
-// Если одна сломается, остальные продолжат работать.
+// Каждая запущена через gwPart: если одна сломается, остальные продолжат работать, а сбой покажут «Настройки скрипта».
+
+// ======================================================================
+// Здоровье скрипта: сбои частей, пропавшие со страниц игры места, переполненная память браузера
+// ======================================================================
+// Всё лежит в localStorage gw_health и показывается вверху «Настроек скрипта». Наружу ничего не отправляется.
+var GW_VER = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '';
+var gwHealthData = null, gwCurPart = '';
+function gwHealth() {
+  if (gwHealthData) return gwHealthData;
+  let h = null;
+  try { h = JSON.parse(localStorage.getItem('gw_health')); } catch (e) {}
+  h = h && typeof h === 'object' ? h : {};
+  if (h.v !== GW_VER) h = { see: h.see, full: h.full };                 // новая версия — старые сбои не показываем
+  h.v = GW_VER; h.err = h.err || {}; h.see = h.see || {};
+  return (gwHealthData = h);
+}
+function gwHealthSave() { try { localStorage.setItem('gw_health', JSON.stringify(gwHealthData)); } catch (e) {} }
+// Сбой части: later — случился уже после запуска, при обновлении страницы
+function gwOops(part, e, later) {
+  try { console.warn('[GWars: ' + part + ']', e); } catch (x) {}
+  const h = gwHealth(), old = h.err[part], m = String((e && e.message) || e).slice(0, 200);
+  if (old && old.m === m && old.p === location.pathname && Date.now() - old.t < 60000) return;
+  h.err[part] = { m, p: location.pathname, t: Date.now(), n: ((old && old.n) || 0) + 1, later: later ? 1 : 0 };
+  gwHealthSave();
+}
+function gwPart(name, fn) {
+  const was = gwCurPart;
+  gwCurPart = name;
+  try {
+    const r = fn(), old = gwHealth().err[name];
+    if (old && !old.later && old.p === location.pathname) { delete gwHealthData.err[name]; gwHealthSave(); }   // на той же странице снова работает
+    return r;
+  } catch (e) { gwOops(name, e); } finally { gwCurPart = was; }
+}
+// Место на странице игры, без которого часть не работает. Предупреждаем, только если раньше его находили (3 раза),
+// а теперь не нашли 8 страниц подряд: так бывает, когда игра сменила разметку.
+function gwSee(what, found) {
+  const h = gwHealth(), x = h.see[what] || (h.see[what] = { ok: 0, miss: 0 });
+  if (found ? x.ok >= 3 && !x.miss : x.ok < 3 || x.miss >= 8) return;
+  if (found) { x.ok = Math.min(3, x.ok + 1); x.miss = 0; } else x.miss++;
+  gwHealthSave();
+}
+// Запись в память браузера. Если она заполнена, убираем временные заметки о прошлых боях и пробуем ещё раз;
+// не вышло — запоминаем это для предупреждения и отдаём ошибку дальше.
+function gwSet(k, v) {
+  const done = () => { const f = gwHealth().full; if (f && f.k === k) { delete gwHealthData.full; gwHealthSave(); } };
+  try { localStorage.setItem(k, v); done(); return; } catch (e) {
+    if (!/quota/i.test(e.name + ' ' + e.message) && e.code !== 22 && e.code !== 1014) throw e;
+    const bid = (/[?&]bid=(\d+)/.exec(location.search) || [])[1] || '-';
+    for (const x of Object.keys(localStorage)) if (/^gw_(bleed|coord|merc_closed|synd_bid)_\d+$/.test(x) && x !== k && !x.endsWith('_' + bid)) localStorage.removeItem(x);
+    try { localStorage.setItem(k, v); done(); return; } catch (e2) {
+      gwHealth().full = { k, t: Date.now() };
+      gwHealthSave();
+      throw e2;
+    }
+  }
+}
+// Разбор куска разметки игры без побочных действий: внутри <template> картинки не грузятся, обработчики не срабатывают
+var gwTpl = null;
+function gwFrag(html) {
+  gwTpl = gwTpl || document.createElement('template');
+  gwTpl.innerHTML = html;
+  return gwTpl.content;
+}
+// Сохранённые данные мог поменять кто угодно (перенос настроек, облако, сама страница): приводим к ожидаемому виду
+function gwNum(x) { return typeof x === 'number' && isFinite(x) ? x : 0; }
+function gwObj(x) { return x && typeof x === 'object' && !Array.isArray(x) ? x : {}; }
+function gwEsc(x) { return String(x).replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';'); }
+// Список проблем словами; пусто — всё в порядке
+function gwProblems() {
+  const h = gwHealth(), out = [], day = (t) => new Date(t).toLocaleString('ru');
+  if (h.full) out.push('Память браузера для игры заполнена: часть данных не сохраняется (' + h.full.k + ', ' + day(h.full.t) + ').');
+  for (const k in h.err) if (Date.now() - h.err[k].t < 7 * 864e5) out.push('Сбой в части «' + k + '» на ' + h.err[k].p + ': ' + h.err[k].m + ' (' + day(h.err[k].t) + ').');
+  for (const k in h.see) if (h.see[k].ok >= 3 && h.see[k].miss >= 8) out.push('Не нахожу на странице: ' + k + '. Похоже, игра изменила страницу.');
+  return out;
+}
 
 // ===================== НАСТРОЙКИ =====================
 // Значения по умолчанию. Менять удобнее в панели: главная страница → «Настройки скрипта».
@@ -76,13 +153,13 @@ var GW_CONFIG = {
 
 // Значения из файла — «по умолчанию»; поверх них — то, что выбрано в панели настроек
 var GW_DEFAULTS = { settings: Object.assign({}, GW_SETTINGS), config: JSON.parse(JSON.stringify(GW_CONFIG)) };
-(function () {
+gwPart('Настройки из памяти', function () {
   let p = {};
   try { p = JSON.parse(localStorage.getItem('gw_prefs') || '{}') || {}; } catch (e) {}
   // вписанное вручную значение, равное временному, не храним: иначе 13.5 осталось бы и после 8 января
   if (p.config && p.config.navRate === 13.5 && GW_CONFIG.navRate === 13.5) {
     delete p.config.navRate;
-    try { localStorage.setItem('gw_prefs', JSON.stringify(p)); } catch (e) {}
+    try { gwSet('gw_prefs', JSON.stringify(p)); } catch (e) {}
   }
   for (const k in p.settings || {}) if (k in GW_SETTINGS && typeof p.settings[k] === 'boolean') GW_SETTINGS[k] = p.settings[k];
   for (const k in p.config || {}) {
@@ -90,7 +167,7 @@ var GW_DEFAULTS = { settings: Object.assign({}, GW_SETTINGS), config: JSON.parse
     const v = p.config[k], d = GW_CONFIG[k];
     if (Array.isArray(d) ? Array.isArray(v) : typeof v === typeof d) GW_CONFIG[k] = v;
   }
-})();
+});
 // Короткий отпечаток строки (два FNV-1a по 32 бита) — для переноса статистики без длинных текстов архива
 function gwHash(str) {
   let a = 0x811c9dc5, b = 0x01000193 ^ str.length;
@@ -105,7 +182,7 @@ function gwHash(str) {
 function gwDevId() {
   let id = '';
   try { id = localStorage.getItem('gw_dev') || ''; } catch (e) {}
-  if (!id) { id = Math.random().toString(36).slice(2, 10); try { localStorage.setItem('gw_dev', id); } catch (e) {} }
+  if (!id) { id = Math.random().toString(36).slice(2, 10); try { gwSet('gw_dev', id); } catch (e) {} }
   return id;
 }
 
@@ -117,12 +194,15 @@ function gwDevId() {
 // (ПК: ник ведёт на info.php?id=…) и в мобильном меню (info.realty.php?id=…).
 // NPC запоминаются с главной (me.php), со своей info.php и из мобильного меню (оно есть на любой странице).
 // Хранится в localStorage gw_me; при входе другим персонажем запись заменяется. Доступно как GW_ME.
-var GW_ME = (function () {
+var GW_ME = gwPart('Персонаж', function () {
   'use strict';
   const KEY = 'gw_me';
   const idOf = h => { const m = /[?&](?:n?id)=(\d+)/.exec(h || ''); return m ? +m[1] : 0; };
   let st = {}, raw = null;
-  try { raw = localStorage.getItem(KEY); st = JSON.parse(raw || '{}') || {}; } catch (e) {}
+  try { raw = localStorage.getItem(KEY); st = gwObj(JSON.parse(raw || '{}')); } catch (e) {}
+  st.id = Math.floor(gwNum(st.id));
+  if (typeof st.nick !== 'string') delete st.nick;
+  if (st.npc) st.npc = (Array.isArray(st.npc) ? st.npc : []).filter((n) => n && gwNum(n.id) && typeof n.name === 'string');
 
   let id = 0, nick = '';
   const ck = /(?:^|;\s*)uid=(\d+)/.exec(document.cookie);
@@ -166,25 +246,25 @@ var GW_ME = (function () {
   if (st.id) {
     delete st.t;                                  // отметка времени не нужна, а из-за неё запись шла на каждой странице
     const out = JSON.stringify(st);
-    if (out !== raw) { try { localStorage.setItem(KEY, out); } catch (e) {} }   // пишем, только если что-то изменилось
+    if (out !== raw) { try { gwSet(KEY, out); } catch (e) {} }   // пишем, только если что-то изменилось
   }
   // До 4.57 счётчик ручных боёв был один на браузер — отдаём его текущему персонажу
   try {
     const old = st.id && localStorage.getItem('gw_ofights');
     if (old) {
-      if (!localStorage.getItem('gw_ofights_' + st.id)) localStorage.setItem('gw_ofights_' + st.id, old);
+      if (!localStorage.getItem('gw_ofights_' + st.id)) gwSet('gw_ofights_' + st.id, old);
       localStorage.removeItem('gw_ofights');
     }
     // До 4.59 и статистика операций была общей. Если подключено облако, она — персонажа из облака
     const ops = st.id && localStorage.getItem('gw_ops_stats_v1');
     if (ops) {
       const to = 'gw_ops_stats_v1_' + ((JSON.parse(localStorage.getItem('gw_cloud') || 'null') || {}).me || st.id);
-      if (!localStorage.getItem(to)) localStorage.setItem(to, ops);
+      if (!localStorage.getItem(to)) gwSet(to, ops);
       localStorage.removeItem('gw_ops_stats_v1');
     }
   } catch (e) {}
   return { id: st.id || 0, nick: st.nick || '', npc: st.npc || [] };
-})();
+}) || { id: '', nick: '' };   // запасное, если часть сломалась
 
 // ======================================================================
 // Операции: история итогов по дням (без срока)
@@ -192,7 +272,7 @@ var GW_ME = (function () {
 // Подробная статистика (gw_ops_stats_v1_<ID>) хранит неделю, а итоги каждого дня складываются сюда и не удаляются:
 // {r: {день: [AP, опыт, опыт операций, Гб]}, s: {день: [AP, эк. опыт, Гб]}}, r — рейды, s — трофеи.
 // Итоги дня только растут, поэтому при объединении (копии, облако, другое устройство) берём большее значение.
-var GW_OPS = (function () {
+var GW_OPS = gwPart('История операций', function () {
   'use strict';
   const me = GW_ME.id ? '_' + GW_ME.id : '';
   const STATS = 'gw_ops_stats_v1' + me, HIST = 'gw_ops_hist' + me;
@@ -213,7 +293,7 @@ var GW_OPS = (function () {
       const was = h[kind][day] || [], now = F[kind].map((f, i) => Math.max(+was[i] || 0, +v[i] || 0));
       if (now.some((x) => x > 0) && now.join() !== was.join()) { h[kind][day] = now; ch = true; }
     }
-    if (ch) try { localStorage.setItem(HIST, JSON.stringify(h)); } catch (e) {}
+    if (ch) try { gwSet(HIST, JSON.stringify(h)); } catch (e) {}
     return ch;
   }
   // Итоги дней из подробной статистики → в историю
@@ -223,14 +303,14 @@ var GW_OPS = (function () {
     return merge({ r: pick(st.days, 'r'), s: pick(st.sdays, 's') });
   }
   return { STATS, HIST, F, hist, merge, absorb };
-})();
+}) || { STATS: 'gw_ops_stats_v1' + (GW_ME.id ? '_' + GW_ME.id : ''), absorb() {}, hist() { return {}; }, merge() {} };   // запасное, если часть сломалась
 
 // ======================================================================
 // Справочник предметов: название → код (statlist.php?r=КОД&type=i)
 // ======================================================================
 // Снимок из экономической статистики (stats.php, «Вооружение в магазинах»). Когда открываешь
 // stats.php, справочник сам дополняется новыми предметами из открытой страницы (localStorage gw_item_codes).
-var GW_ITEMS = (function () {
+var GW_ITEMS = gwPart('Предметы', function () {
   'use strict';
   const KEY = 'gw_item_codes';
   const SNAP = 'AAT m.52=aat|ACE Helmet=acehelmet|AMR-2=amr2|APS 95=aps95|AR70/84 "Beretta"=ar70|Advanced Multitool=adv_multitool|Agram 2000=agram|BAR M22=bar|Barrett M468=m468|Beretta ARX-160=arx160|Beretta ARX-200=arx200|Beretta MX4=berettamx4|Bofors AK-5=bofors|Bor 7.62=bor762|Bora JNG-90=bora|Bushmaster M17s=m17s|CIS SR-88=sr88|CZ 700 M1=cz700|CZ SA Vz.58=cz_sa|CZ-805=cz805|Calico M960=calico|CamelBak Delta Vest=camelbak|Cessna 182=cessna|Colt 633=colt|Colt m636=colt636|Desert Eagle .50=eagle|EMI-эмиттер Nullwave=nullwave|EMP-A=emp_a|EMP-IR=emp_ir|EMP-IRS=emp_irs|EMP-S=emp_s|Enfield L1A1=l1a1|Enfield SA-80=enfield80|F&D Defence .308=fd308|F-Стимулятор=stim_f|FARA 83=fara83|FMG-9=fmg9|FMK-3=fmk3|FN SCAR Mk.16=fnscar|FN SLP=fnslp|FN-FAL=fnfal|FR-F2=f2|Falcon=falcon|FieldMaster IP100=fieldmaster|Frag Grenade MK-3=fg3l|G3-AA=g3aa|GL-06 40mm=gl06|GL1=sw_gl1|GL1-S=sw_gl1_sg|GPS Навигатор=gps|Gepard M3=gepard|Gilboa A.P.R.=gilboa|Greenbook=greenbook|HAWK 97=hawk|HG-78=hg78|HG-84=hg84|HK 417=hk417|HK MG-36=mg36|HK MR762=hk762|Heavy Vega Armour=hvarmour|HellsBreath=hellsbreath|Hummer H1=h1|IHPS Helmet=ihpshelmet|Jackhammer=jackhammer|Keppeler KS-V=ksv|L96 A1=l96|LF-57=lf57|Lexus GX470=lexus|M-16=m16|M-24 Light=m24|M-37=m37|M-60=m60|M-61 Volcano=m61|M-82 Valmet=m82|M14=m14|M14 Thermite=anm14|M16A2 Heavy Gun=m16a2|M202 FLASH=m202|M203=sw_m203|M249 SAW=saw|M3=m3|M34 Ph=m34ph|M67=m67|MDN=mdn|ME-85 Frag Grenade=me85|MG-45 Sturm=sturm|MG-95 ONYX=onyx|MM-1 40x46mm=mm1|MRX-81=mrx81|Mauser M-86=mauser|Mk-5 Frag Grenade=fg5|Mk-6 Frag Grenade=fg6|Mk-7 Frag Grenade=fg7|Mk-8 Black Dust=fg8bd|Multitool=multitool|NL 90=nl90|Neostead=neostead|NightTrace IR=ntir|Noreen ULR .338=ulr338|Nova Tactical=sgun2|OM50 Nemesis=om50|OTV Armour=otv_armour|PAS Helmet=pasfgt|PGM Ultima Ratio=ultima|PSG-1=psg|Phantom 812=phantom812|Police Rifle=police|Pro-Hunter Safari=prohunter|R10 HG=r10|Remington 870=remington|Remington R11=r11|Rising Sun T62=type62|Ruger BeerCat 22lr=rbcat|S-Стимулятор=stim_s|S.A.F=saf|S2 Tiger=tiger|S9 SMG .45=s9|SAW Airsoft MG=saw_airsoft|SG 541=sg541|SIG MG 710=sig710|SIG-550=sig|SPAS 12=spas12|SPAS 15=spas15|SR-100=sr100|SRM 1216=srm1216|SSG 550=ssg|STG-44=stg44|Savage 100FP=savage100fp|Savage 10FP=savage10fp|Scorpion EVO=scorpionevo|Spear SR-7=sr7|Spec Ops Vest=soarmour|Steyr AUG=steyr|Steyr IWS-2007=steyr_iws|Steyr Mpi 81=mpi81|Suomi M-1931=suomi|Synergic W-1=synergic|TRW LMR=trw|Tacticam X01=tacticam|Tikka T3 Tactical=tikka|Toyota Celica=celica|Type 67 HMG=type67|Type 95 MG=type95|UBL-37=sw_ubl37|UMP=ump|VZ-59 Heavy Gun=vz59|Vektor R4=vektor|Vektor SS-77=vektorss77|VersaMax Tactical=versamax|Vickers MG Light=vickers|Woodland Camo=woodland|XK-12 7.62=xk12|XM 806=xm806|XM-26 LSS=xm26|XM-312=xm312|Yamaha Virago=virago|i-Vision=ivision|mk48 Venom=venom|АRM "Галил"=galil|АКС=aks|Армейские ботинки=boots|Армейские сапоги=armyboots|Ботинки Alpingarde=alpingarde|Ботинки Desert Soldier=desertboots|Ботинки Forestmaster=fmboots|Ботинки Lockhood=lockhood|Ботинки SWAT Tactical=swatt_boots|Ботинки Special Field=sfieldboots|Ботинки Storm Recon=reconboots|Ботинки Коммандос=commboots|Ботинки штурмовика=shboots|Бронебойный комплект=up_damage|Бронежилет "Альфа"=armour_alpha|Бронежилет "Апекс"=apexarmour|Бронежилет 1-го класса=bronik1|Бронежилет 2-го класса=bronik2|Бронежилет Eclipse=eclipse|Бронежилет MKT=mkt_armour|Бронежилет SA-7=sarmour7|Броня 5 класса=bronik5|Броня 6 класса=bronik6|Броня 7 класса=bronik7|Велосипед=bike|Ветромер K4500=k4500|Винтовка FS2000=fs2000|Винтовка G3=g3|Винтовка M40=m40|ГМ-94=gm94|Граната F-1=grenade_f1|Гранатомёт=glauncher|Грузовик Mack=mack|ДГ-1=grenade_dg1|Десантный шлем=dhelmet|Детектор TNSense=tnsense|Дробовик Hunter=hunter|ЗПК "Кремень"=zpk|КОРД-6П50=kord|Камаз=kamaz|Камуфляж=mask2|Камуфляж Forest Ghost=forestghost|Камуфляжный плащ=mask1|Карабин R8=r8|Картофелемёт #2=potato2|Катер=boat2|Кевларовая броня=carmour|Кирзовые сапоги=kboots|Коктейль Молотова=molotov|Кольцо Grace=grace|Компас=compass|Комплект апгрейда брони=up_armour|Комплект апгрейда шлемов=up_helmet|Комплект брони ног=up_boots|МФИ-7=mfi7|Маска штурмовика=assaultmask|Маскхалат GSMask=gsmask|Маскхалат Ghost=ghostmask|Маскхалат KillSuit=killsuit|Маскхалат Shadow Squad=shadowsquad|Маскхалат Бархан=barhan|Модуль дальности=up_distance|Модуль скорострельности=up_shots|Морской паром=parom|Мотоцикл=motobike|НСВ=nsv|Напалм=napalm|Наушники «Desert Hunter»=dhphones|Нож OKC-3S=okc3s|ОР-1=lights|ОР-1С=lightss|ОР-1Т=lightst|ОР-2C=lightsm|Охотничий камуфляж=huntercamo|Очки S-Vision=svision|ПП Вихрь=vihr|ПП Каштан=kashtan|ПП Кедр=kedr|ПП Узи=uzi|ПП-19 Бизон=bizon|ПТРК "Корнет"=ptrk|Паракорд ПК-Т=paracord|Пейнтбольный маркер=pb_marker|Печенег=p41|Пистолет ТТ=ttgun|Подсумок Molle WF=mollebag|Пояс "Барсук"=barsuk|Пояс "Навигатор"=navibelt|Пояс инженера=engineerbelt|Пулемёт FN MAG=fnmag|Пулемёт HK MG-4=mg4|Пулемёт MG-3=mg3|Пулемёт ZB 53=zb53|Пустынный камуфляж=desertcamo|РГ-6 «Гном»=rg6|РГД-2=rgd2|РГД-2М=rgd2m|РГД-2С=rgd2s|РГД-5=rgd5|РГН=rgn|РГО-1=rgo|РКГ-3=rkg3|РПГ=rpg|Разгрузочный жилет=carryingvest|Рация Falcon=radio_falcon|Рация RadioRanger=radioranger|Рация SWAT-R1=swat_r1|Рогатка=rogatka|Рысь=rmb93|СВ-18 "Дозор"=sv18|СВД=svd|Сайга=saiga|Саперная лопатка=saperka|Страйкер=striker|Сувенирный патрон=bullet|ТОЗ-194=toz|Тактические наушники=theadset|Тепловизор DVS-100=dvs100|Тепловизор IR-Tec=irtec|Тепловизор IRT-7=irt7|Тепловизор PVS-15=pvs15|Тепловизор XTS-R=xtsr|Тяжелые щитки=hshields|Универсальная лопата=ushovel|Фляга HDF1=flask_hdf1|Фляга TF-141=flask_tf141|Фляга с виски=flask|Фонарь WL-21=wl21|Форт-401=fort401|Часы Бригадирские=watch_com|Широкий армейский пояс=armybelt2|Шлем "Defender"=defender|Шлем 3-го класса=helmet3|Шлем FAST-X=fastx|Шлем IBS=ibshelmet|Шлем Urban Ops=urbanops|Шлем М-1=m1helmet';
@@ -249,10 +329,12 @@ var GW_ITEMS = (function () {
       const k = norm(name);
       if (map.get(k) !== code) { map.set(k, code); extra[k] = code; added++; }
     }
-    if (added) try { localStorage.setItem(KEY, JSON.stringify(extra)); } catch (e) {}
+    if (added) try { gwSet(KEY, JSON.stringify(extra)); } catch (e) {}
   }
   return { code: (name) => map.get(norm(name)) || '', norm };
-})();
+});
+
+gwSee('номер твоего персонажа', !!(GW_ME && GW_ME.id));
 
 // ======================================================================
 // Общий наблюдатель за изменениями страницы (один вместо отдельного в каждой части)
@@ -262,7 +344,7 @@ var GW_ITEMS = (function () {
 // или исчезли элементы: тикающие таймеры (HP, AP, время хода — меняется только текст) и чат
 // никого не будят. fn вызывается не чаще раза в delay мс (0 — сразу, до отрисовки кадра).
 // keep = true — в fn передаются накопленные изменения. Правки самой fn наблюдатель пропускает.
-var gwOnDom = (function () {
+var gwOnDom = gwPart('Наблюдатель за страницей', function () {
   'use strict';
   const subs = [];
   const SKIP = { hpheader: 1, chattimeline: 1, chatpingdiv: 1 };
@@ -273,7 +355,7 @@ var gwOnDom = (function () {
     s.timer = 0;
     const muts = s.muts;
     s.muts = [];
-    try { s.fn(muts); } finally { obs.takeRecords(); }   // свои же правки не считаем изменением страницы
+    try { s.fn(muts); } catch (e) { gwOops(s.part, e, true); } finally { obs.takeRecords(); }   // свои же правки не считаем изменением страницы
   }
   function onMuts(muts) {
     let hits = null;
@@ -286,19 +368,19 @@ var gwOnDom = (function () {
     }
   }
   return function (fn, delay, keep) {
-    subs.push({ fn, delay: delay || 0, keep: !!keep, timer: 0, muts: [] });
+    subs.push({ fn, delay: delay || 0, keep: !!keep, timer: 0, muts: [], part: gwCurPart });
     if (keep) keepAny = true;
     if (obs || !document.body) return;
     obs = new MutationObserver(onMuts);
     // Outland при шаге заменяет всё содержимое body разом — там хватит следить за самим body
     obs.observe(document.body, { childList: true, subtree: !/^\/walk(\.\w+)?\.php$/.test(location.pathname) });
   };
-})();
+}) || function () {};   // запасное, если часть сломалась
 
 // ======================================================================
 // 1. Бой: кнопка «закрыть наймов» (страницы боя, заявок и наблюдения)
 // ======================================================================
-(function () {
+gwPart('Бой: кнопка «закрыть наймов»', function () {
   'use strict';
   if (!GW_SETTINGS.mercsButton) return;
   if (!/^\/(b0\/b\.php|wargroup\.php|warlog\.php)/.test(location.pathname)) return;
@@ -318,7 +400,7 @@ var gwOnDom = (function () {
 
   const ls = {
     get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
-    set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
+    set(k, v) { try { gwSet(k, v); } catch (e) {} },
     del(k) { try { localStorage.removeItem(k); } catch (e) {} },
   };
 
@@ -528,12 +610,12 @@ var gwOnDom = (function () {
     }
     return false;
   }
-})();
+});
 
 // ======================================================================
 // 2. Операции: статистика опыта / AP / Гб, компактные карточки, авто-галочка предмета
 // ======================================================================
-(function () {
+gwPart('Операции: статистика опыта / AP / Гб, компактные карточки, авто-галочк', function () {
   'use strict';
   if (!location.pathname.startsWith('/ops.php')) return;
   if (!GW_SETTINGS.opsStats && !GW_SETTINGS.opsCompact && !GW_SETTINGS.opsAutoItem && !GW_SETTINGS.opsItemLinks) return;
@@ -598,7 +680,7 @@ var gwOnDom = (function () {
     return s;
   }
   function save(s) {
-    try { localStorage.setItem(STORE_KEY, JSON.stringify(s)); } catch (e) {}
+    try { gwSet(STORE_KEY, JSON.stringify(s)); } catch (e) {}
   }
   function dayKey(d) { return d.toISOString().slice(0, 10); }
   function serverNow() { return new Date(Date.now() + DAY_TZ_OFFSET * 3600000); } // UTC-поля = серверное время
@@ -687,6 +769,8 @@ var gwOnDom = (function () {
     return changed;
   }
 
+  gwSee('запас AP на странице операций', !!document.getElementById('opap'));
+
   // ---------- потраченные AP ----------
   // Ловим отправку формы операции (разведка, налёт, поиск наводки), а затем ответ сервера.
   // AP засчитываются, только если после ответа запас реально уменьшился.
@@ -707,11 +791,18 @@ var gwOnDom = (function () {
     const btn = e.submitter || form.querySelector('[data-cost]');
     const cls = form.querySelector('input[name=cls]');
     pending = {
+      want: fieldsOf(form),
       salv: cls ? cls.value === 'salvage' : PAGE === 'salv',
       before: currentAp(),
       cost: btn ? parseInt(btn.getAttribute('data-cost'), 10) || 0 : 0,
     };
   }, true);
+
+  // Поля формы, по которым узнаём ответ именно на неё: страница обновляет и другое теми же запросами
+  const fieldsOf = (form) => [...new FormData(form)].filter((x) => typeof x[1] === 'string');
+  const isOurs = (data) => { const q = new URLSearchParams(String(data || '')); return pending.want.every(([k, v]) => q.getAll(k).includes(v)); };
+  // после проверки «не робот» игра шлёт другую форму — ждём ответ на неё
+  document.addEventListener('submit', (e) => { if (pending && e.target.matches && e.target.matches('form.opcapf')) pending.want = fieldsOf(e.target); }, true);
 
   function onAnswer(html) {
     if (!pending || typeof html !== 'string') return;
@@ -741,7 +832,7 @@ var gwOnDom = (function () {
   if (GW_SETTINGS.opsStats && W.jQuery) {
     W.jQuery(document).ajaxComplete((ev, xhr, settings) => {
       if (settings && /ops\.php/.test(settings.url || '') && /ajax=1/.test(String(settings.data || ''))) {
-        onAnswer(xhr && xhr.responseText);
+        if (pending && isOurs(settings.data)) onAnswer(xhr && xhr.responseText);
       }
     });
   }
@@ -949,7 +1040,7 @@ var gwOnDom = (function () {
     hbox.querySelector('.gwhlist').scrollTop = top;
   }
   function uiSave() {
-    try { localStorage.setItem(HUI_KEY, JSON.stringify({ open: ui.open, per: ui.per, grp: ui.grp, mode: ui.mode, sort: ui.sort, old: ui.old, from: ui.from, to: ui.to })); } catch (e) {}
+    try { gwSet(HUI_KEY, JSON.stringify({ open: ui.open, per: ui.per, grp: ui.grp, mode: ui.mode, sort: ui.sort, old: ui.old, from: ui.from, to: ui.to })); } catch (e) {}
   }
   hbox.addEventListener('click', (e) => {
     const x = e.target.closest && e.target.closest('[data-k],[data-go],[data-c],[data-open],[data-copy]');
@@ -988,7 +1079,7 @@ var gwOnDom = (function () {
     if (hs) { ui.open = ui.open === hs.dataset.kind ? '' : hs.dataset.kind; ui.at = ''; ui.sort = 0; uiSave(); render(); return; }
     if (!e.target.closest || !e.target.closest('.gwavg')) return;
     avg = !avg;
-    try { localStorage.setItem(AVG_KEY, avg ? '1' : '0'); } catch (e2) {}
+    try { gwSet(AVG_KEY, avg ? '1' : '0'); } catch (e2) {}
     render();
   });
 
@@ -1119,7 +1210,7 @@ var gwOnDom = (function () {
       const left = t.trim().match(/действует ещё\s*([^;]*?)\.?\s*(?:;|$)/);
       const parts = [];
       if (facts) parts.push('факты <b>' + facts[1].replace(/\s/g, '') + '</b>');
-      if (left) parts.push(left[1].trim());
+      if (left) parts.push(gwEsc(left[1].trim()));
       if (parts.length) meta.innerHTML = parts.join(' · ');
       meta.setAttribute('data-gw', '1');
     }
@@ -1129,8 +1220,8 @@ var gwOnDom = (function () {
       const t = ch.textContent;
       const m = t.match(/([≈~]?\s*\d+%)\s*успех/);
       const withItem = t.match(/с предметом\s*([≈~]?\s*\d+%)/);
-      if (m) ch.innerHTML = 'налёт <b>' + m[1].replace(/\s+/g, '') + '</b>' +
-        (withItem ? ' <span class=opsm>(' + withItem[1].replace(/\s+/g, '') + ' с предметом)</span>' : '');
+      if (m) ch.innerHTML = 'налёт <b>' + gwEsc(m[1].replace(/\s+/g, '')) + '</b>' +
+        (withItem ? ' <span class=opsm>(' + gwEsc(withItem[1].replace(/\s+/g, '')) + ' с предметом)</span>' : '');
       ch.setAttribute('data-gw', '1');
     }
 
@@ -1151,7 +1242,7 @@ var gwOnDom = (function () {
       panel.classList.toggle('gwarchclosed', !open);
       head.addEventListener('click', () => {
         const nowOpen = panel.classList.toggle('gwarchclosed') === false;
-        try { localStorage.setItem(ARCH_KEY, nowOpen ? '1' : '0'); } catch (e) {}
+        try { gwSet(ARCH_KEY, nowOpen ? '1' : '0'); } catch (e) {}
       });
     }
   }
@@ -1175,14 +1266,14 @@ var gwOnDom = (function () {
       timer = setTimeout(refresh, 50);
     }).observe(dossier, { childList: true, subtree: true });
   }
-})();
+});
 
 // ======================================================================
 // 3. Недвижимость синдиката (вкладка «Контроль»)
 //    Свой синдикат: скрываем объекты без вакансий (у объекта с местами есть зарплата «Шахта $202»)
 //    и фильтруем по острову. Чужие синдикаты: по умолчанию только объекты без звёздочки.
 // ======================================================================
-(function () {
+gwPart('Недвижимость синдиката', function () {
   'use strict';
   if (!location.pathname.startsWith('/syndicate.php')) return;
   const sid = (location.search.match(/[?&]id=(\d+)/) || [])[1];
@@ -1237,9 +1328,9 @@ var gwOnDom = (function () {
   }
   function save() {
     try {
-      localStorage.setItem(OWN ? SHOW_KEY : STAR_KEY, showAll ? '1' : '0');
+      gwSet(OWN ? SHOW_KEY : STAR_KEY, showAll ? '1' : '0');
       if (!OWN) return;
-      localStorage.setItem(ISLAND_KEY, island);
+      gwSet(ISLAND_KEY, island);
     } catch (e) {}
   }
 
@@ -1277,7 +1368,7 @@ var gwOnDom = (function () {
   }
 
   apply();
-})();
+});
 
 // ======================================================================
 // 21. Дальность своего оружия (для динамического центра)
@@ -1287,7 +1378,7 @@ var gwOnDom = (function () {
 // + апгрейд мастерской (каждая «D» в [x+D] — +1). Точное число берём со страницы предмета, но только
 // своего оружия, открытого из «Вооружения» или своей страницы персонажа: у подарочных (Квантатор и т.п.)
 // параметры у каждого экземпляра свои, чужой с тем же названием не подходит. Хранится в localStorage gw_wrange.
-var GW_WRANGE = (function () {
+var GW_WRANGE = gwPart('Дальность оружия', function () {
   'use strict';
   const BASE = {"Basilisk-7":38,"AV-50 Anvil":36,"UMG-91 Raptor":36,"HMG-51":34,"UKM-2000M":30,"HK 121 GPMG":28,"Negev NG7":20,"HK MG5 A2":28,"Ares Shrike 5.56":24,"AG-C":25,"MG-50":20,"MiniGun 7.62":18,"FN BRG-17 Spitfire":15,"Ares 16 AMG":14,"ПССГ":14,"HK MG-43":13,"Colt M16 LMG":10,"ПКМ":9,"HK-21 Wiper":8,"Амели":8,"S&W Magnum":1,"Parallax LRS":44,"Tessera T4":42,"ARC-50 Tactical":42,"HPR .338":40,"Remington MSR":35,"KAC M110":34,"Arctic Warfare Magnum":34,"Thor M408":32,"Sateravi MSWP":34,"Mauser SR-93":30,"RPA Rangemaster":28,"Steyr Scout Tactical":28,"Barret XM500":24,"McMillan CS5":22,"RT-20 Silent Shot":22,"ВССК \"Выхлоп\"":22,"TEI M89-SR":20,"PGM Mini-Hecate .338":18,"BFG-50":20,"Barret M99":18,"HMG-70 Brimstone":34,"Steamroller STR .50":32,"Пулемёт ARS-4":32,"MG-95 ONYX":30,"КОРД-6П50":26,"XM 806":24,"Vektor SS-77":22,"Форт-401":16,"Zastava M87":24,"mk48 Venom":20,"MG-45 Sturm":18,"AAT m.52":14,"M-61 Volcano":14,"HK MG-36":12,"Пулемёт HK MG-4":12,"Vickers MG Light":10,"M-60":8,"SIG MG 710":8,"АRM \"Галил\"":7,"НСВ":6,"Пулемёт ZB 53":7,"M249 SAW":6,"Печенег":6,"Rising Sun T62":6,"Пулемёт MG-3":6,"M16A2 Heavy Gun":6,"LSW L-86":4,"Брен L4":6,"Пулемёт FN MAG":4,"Type 95 MG":2,"FN-Minimi":1,"Talon .300":38,"Wildfire B12":36,"СВ-18 \"Дозор\"":36,"BAR M22":34,"SR-100":33,"Gepard M3":31,"PGM Ultima Ratio":30,"Bor 7.62":30,"Remington R11":28,"F&D Defence .308":25,"AMR-2":30,"Keppeler KS-V":28,"Bora JNG-90":26,"CZ 700 M1":26,"Tikka T3 Tactical":24,"Noreen ULR .338":20,"Steyr IWS-2007":20,"Savage 10FP":18,"M-24 Light":20,"Falcon":16,"SSG 3000 Black":18,"B-94":15,"SSG 2000":16,"СВД":16,"M-76":16,"SSG 550":14,"PSG-1":15,"Remington 700 VTR":14,"Mauser M-86":12,"Винтовка M40":12,"CZ 527 Varmint":10,"Vapensmia 149-F1":8,"L96 A1":8,"Снайперская винтовка":4,"R10 HG":20,"EMP-IRS":10,"Mk-7 Frag Grenade":12,"M34 Ph":8,"M14 Thermite":8,"Mk-6 Frag Grenade":10,"HG-84":12,"HG-78":10,"M67":8,"EMP-S":10,"L83 A1 HG":20,"Frag Grenade MK-3":6,"EMP-IR":10,"РГН":8,"M84":16,"РГД-2М":10,"MDN":5,"РКГ-3":6,"ОР-1":10,"РГД-2":10,"Граната F-1":3,"РГД-5":5,"EMP-A":20,"Mk6 Breacher":34,"M32 MGL":28,"GRG-72":29,"MM-1 40x46mm":24,"РГ-6 «Гном»":24,"HK GMG":17,"GL-06 40mm":8,"ГМ-94":8,"АГС-30":16,"РПГ-16 \"Гром\"":10,"РПГ-У":14,"GRG-48":10,"Гранатомёт":8,"ПТРК \"Корнет\"":12,"РПГ":5,"Caiman 12x76":34,"Mastiff Mk III":32,"Phantom 812":28,"SRM 1216":26,"FN SLP":24,"VersaMax Tactical":22,"GL1-S":26,"Карабин R8":22,"Liberator mk3":16,"PUBGL":16,"Benelli M4":12,"HAWK 97":2,"Neostead":6,"Рысь":4,"Сайга":10,"Страйкер":2,"Jackhammer":1,"ТОЗ-194":7,"M-37":4,"Nova Tactical":3,"Tailwind .277":36,"MRX-81":34,"Spear SR-7":32,"Beretta ARX-200":30,"CZ-805":28,"Enfield SA-80":26,"HK MR762":21,"GL1":26,"S2 Tiger":24,"Vektor R4":22,"HK 417":20,"Bushmaster M17s":18,"Bofors AK-5":16,"FN SCAR Mk.16":15,"Винтовка FS2000":14,"M-82 Valmet":13,"FN-FAL":12,"CIS SR-88":12,"G3-AA":10,"FARA 83":12,"Винтовка G3":10,"CZ SA Vz.58":12,"M14":10,"STG-44":8,"SIG-550":10,"TRW LMR":8,"XM8":6,"SG 541":6,"HK-53":4,"Enfield L1A1":4,"АК-74":2,"M-16":2,"АК-47":2,"Obsidian 10G":38,"Haymaker 10/70":36,"Bushrunner R15":34,"UTAS XTR-12":32,"Origin-12S":30,"FABARM Tactical":28,"M6-S":28,"UTAS UTS-15":26,"USAS-15":22,"XGL-40s":22,"USAS-12":14,"Вепрь-12":12,"Mossberg 590":12,"Hornet Mk II":41,"SMG Wildcat .45":39,"ПП Кобальт":38,"SMG Rattler 40R":36,"SIG MPX-K":32,"B&T APC-9":30,"Uzi Pro":28,"PM-06":26,"TDI Kriss V2":22,"HK MP-7":15,"P-90":12,"Kinetics CPW":10,"Scorpion":12,"Beretta M12":10,"MP-5":4,"Riptide 9x19":36,"Skink CQB":34,"SMG K-9":34,"SMG Asmita 9x19":32,"PMX 9x19":30,"Gilboa A.P.R.":28,"FMG-9":26,"Beretta MX4":24,"Scorpion EVO":22,"Colt m636":20,"ПП-19 Бизон":14,"Agram 2000":12,"Steyr Mpi 81":10,"S.A.F":7,"ПП Вихрь":10,"FMK-3":10,"Colt 633":8,"Ingram M6":8,"Suomi M-1931":8,"ПП Каштан":8,"M-4 Спектр":4,"GG-95":3,"LF-57":1,"Outrider SPR":42,"AR-62 Vanguard":40,"Blackarms A8":38,"Bushmaster ACR":36,"SIG MCX":34,"Barrett REC7":32,"Thales F90 Launcher":30,"Thales F90":30,"M6":28,"SC-2010 HPMWS":32,"Galil ACE":28,"ГП-34":24,"SG-552 SWAT":26,"HK G41":24,"HK G36":22,"AK-103":20,"Steyr A3":20,"ТКБ-517":18,"XGL-40":22,"XCR 5.56":17,"АБ-762 Тайга":16,"KA-90":15,"Гроза-1":14,"HK416":14,"FN FNC":13,"Винтовка F2000":12,"АН-94":10,"OICW 5.56":6,"Винтовка G-11":4,"Mk-8 Black Dust":16,"M3":8,"РГО-1":6,"ОР-1Т":10,"Barrett M468":29,"SOAR":28,"M203":20,"APS 95":16,"Beretta ARX-160":12,"SAR-5.56":12,"Steyr AUG":7,"Schmeisser MKb42":2,"Savage 100FP":22,"FR-F2":18,"OM50 Nemesis":16,"Police Rifle":14,"S9 SMG .45":32,"ПП Кедр":16,"Walther MPL":10,"MAS-38":4,"XK-12 7.62":28,"UBL-37":20,"XM-312":16,"VZ-59 Heavy Gun":12,"Type 67 HMG":7,"AR70/84 \"Beretta\"":6,"Lewis MG":2,"Nova Shredder NS-90":29,"SPAS 15":18,"XM-26 LSS":20,"Remington 870":2,"M202 FLASH":20,"Балкан 40мм":20,"PAW-20":12,"Пейнтбольный маркер":2,"Пулемет RMG.50":32,"LWMMG .338":26,"Ultimax HMG":22,"ПКМС 7,62":16,"АА-52 Attaque":11,"РПК":10,"ПК 7,62":6,"DSR-1":38,"Armalite AR-10":28,"Parker-Hale M-85":26,"Barrett M107":20,"Tactical M-600":20,"M-9 Enforcer":34,"MTAR-21":24,"ПП-90М1":13,"Vortex SG-12":35,"Kel-Tec KSG":18,"MAG-7":7,"Mk 47 Striker":27};
   // государственное оружие (продаётся за $, не за EUN) и гос. пистолеты — по магазинам, 23.12.2026
@@ -1296,25 +1387,28 @@ var GW_WRANGE = (function () {
   const MOD = {"LB":2,"BP":2,"DD":1,"LY":2,"FG":2,"HO":2,"JL":2,"BD":1,"SBD":2};
   const KEY = 'gw_wrange';
   const norm = (x) => (x || '').replace(/ё/g, 'е').replace(/\s*\[\d+\/\d+\]\s*$/, '').replace(/\s+/g, ' ').trim();
-  const baseKey = {};
-  Object.keys(BASE).forEach((k) => { baseKey[norm(k).toLowerCase()] = BASE[k]; });
+  let baseKeyMap = null, typeByMap = null;                // строятся при первом обращении: нужны не на каждой странице
+  const baseKey = () => { if (!baseKeyMap) { baseKeyMap = {}; Object.keys(BASE).forEach((k) => { baseKeyMap[norm(k).toLowerCase()] = BASE[k]; }); } return baseKeyMap; };
   const bare = (name) => norm(name).replace(/\s*\[[^\]]*\]/g, '').trim().toLowerCase();
   const kind = (name) => (PISTOL.has(bare(name)) ? 'pistol' : GOV.has(bare(name)) ? 'gov' : '');
   // Тип оружия по названию (как в skill_combat_*): таблица BASE идёт группами, здесь — с какого названия начинается группа.
   // У ПР-23 тип в букве: А, С, П.
   const GROUP = { 'Basilisk-7': 'heavy', 'S&W Magnum': 'pistols', 'Parallax LRS': 'snipe', 'HMG-70 Brimstone': 'heavy', 'Talon .300': 'snipe', 'R10 HG': '', 'Mk6 Breacher': 'explosives',
     'Caiman 12x76': 'sgun', 'Tailwind .277': 'auto', 'Obsidian 10G': 'sgun', 'Hornet Mk II': 'pistols', 'Outrider SPR': 'auto', 'Mk-8 Black Dust': '' };
-  const typeBy = {};
-  let grp = '';
-  for (const k of Object.keys(BASE)) { if (k in GROUP) grp = GROUP[k]; typeBy[norm(k).toLowerCase()] = grp; }
-  typeBy['акс'] = 'auto';
-  const type = (name) => (PISTOL.has(bare(name)) ? 'pistols' : { 'А': 'auto', 'С': 'snipe', 'П': 'heavy' }[(/^ПР-23\s*\[([АСП])\d/.exec(norm(name)) || [])[1]] || typeBy[bare(name)] || '');
+  const typeBy = () => {
+    if (typeByMap) return typeByMap;
+    typeByMap = { 'акс': 'auto' };
+    let grp = '';
+    for (const k of Object.keys(BASE)) { if (k in GROUP) grp = GROUP[k]; typeByMap[norm(k).toLowerCase()] = grp; }
+    return typeByMap;
+  };
+  const type = (name) => (PISTOL.has(bare(name)) ? 'pistols' : { 'А': 'auto', 'С': 'snipe', 'П': 'heavy' }[(/^ПР-23\s*\[([АСП])\d/.exec(norm(name)) || [])[1]] || typeBy()[bare(name)] || '');
   // Подарочная ПР-23: дальность — число в названии («ПР-23 [А42+]» → 42)
   const gift = (n) => +(/^ПР-23\s*\[\D*(\d{2})/.exec(n) || [])[1] || 0;
   function calc(name) {                               // «AR-62 Vanguard [LY][D+D]» → 40 + 2 + 2
     const n = norm(name);
     if (gift(n)) return gift(n);
-    const b = baseKey[n.replace(/\s*\[[^\]]*\]/g, '').trim().toLowerCase()];
+    const b = baseKey()[n.replace(/\s*\[[^\]]*\]/g, '').trim().toLowerCase()];
     if (!b) return 0;
     let r = b;
     for (const m of n.matchAll(/\[([^\]]+)\]/g)) {
@@ -1372,12 +1466,12 @@ var GW_WRANGE = (function () {
     if (mk.length > 30) mk.slice(0, mk.length - 30).forEach((k) => delete s.mine[k]);
     const ks = Object.keys(s.exact);
     if (ks.length > 200) ks.slice(0, ks.length - 200).forEach((k) => delete s.exact[k]);
-    if (JSON.stringify(s) !== before) { try { localStorage.setItem(KEY, JSON.stringify(s)); } catch (e) {} }
+    if (JSON.stringify(s) !== before) { try { gwSet(KEY, JSON.stringify(s)); } catch (e) {} }
   }
 
   return {
     calc, kind, type, names: Object.keys(BASE).concat('АКС'), MOD,
-    known: (name) => !!gift(norm(name)) || bare(name) in baseKey,
+    known: (name) => !!gift(norm(name)) || bare(name) in baseKey(),
     // { r: дальность (меньшая из рук), names, missing: [оружие без известной дальности] }
     get() {
       const names = s.cur || [];
@@ -1387,7 +1481,7 @@ var GW_WRANGE = (function () {
       return { r: known.length ? Math.min(...known) : 0, names, missing, kinds: names.map(kind) };
     },
   };
-})();
+});
 
 // ======================================================================
 // 26а. Состав для замен (режим координатора): кто с каким оружием может войти
@@ -1395,7 +1489,7 @@ var GW_WRANGE = (function () {
 // Список вставляют в настройках, строка на бойца: «ник оружие1, оружие2». Оружие — название или его часть
 // (Outrider, Mk6 [SBD], ПР-23 А44), тип с дальностью (автомат 43) или просто дальность (36). 0 — войти, чтобы сдвинуть центр.
 // Хранится в localStorage gw_coord_roster. В обычный перенос настроек не попадает: там секреты синдиката.
-var GW_ROSTER = (function () {
+var GW_ROSTER = gwPart('Состав для замен', function () {
   'use strict';
   const KEY = 'gw_coord_roster';
   const norm = (x) => String(x || '').replace(/[\u00a0\s]+/g, ' ').trim();
@@ -1498,16 +1592,24 @@ var GW_ROSTER = (function () {
   const get = () => { const t = text(); if (t !== was) { was = t; got = parse(t); } return got; };
   // Что в руках сейчас: читаем со страницы персонажа, которую открыл сам координатор. gw_coord_seen: {id: {t, g: [оружие], b: граната}}
   const SEEN = 'gw_coord_seen';
-  const seenAll = () => { try { return JSON.parse(localStorage.getItem(SEEN)) || {}; } catch (e) { return {}; } };
+  const seenAll = () => {
+    let all = {};
+    try { all = gwObj(JSON.parse(localStorage.getItem(SEEN))); } catch (e) {}
+    for (const k of Object.keys(all)) {
+      const x = all[k];
+      if (!/^\d+$/.test(k) || !x || !gwNum(x.t) || !Array.isArray(x.g) || x.g.some((n) => typeof n !== 'string') || typeof x.b !== 'string') delete all[k];
+    }
+    return all;
+  };
   const pid = location.pathname === '/info.php' && (/[?&]id=(\d+)/.exec(location.search) || [])[1];
   if (GW_SETTINGS.dcCoord && pid && /Вооружение/.test(document.body.textContent)) {
-    const g = [], re = /(?:Правая|Левая) рука(?:(?!<br|<\/tr|рука)[\s\S]){0,200}?<a [^>]*item\.php[^>]*>([^<]*)/g, div = document.createElement('div');
-    for (let m; (m = re.exec(document.body.innerHTML));) { div.innerHTML = m[1]; g.push(norm(div.textContent)); }
+    const g = [], re = /(?:Правая|Левая) рука(?:(?!<br|<\/tr|рука)[\s\S]){0,200}?<a [^>]*item\.php[^>]*>([^<]*)/g, html = document.body.innerHTML;
+    for (let m; (m = re.exec(html));) g.push(norm(gwFrag(m[1]).textContent));
     const b = [...document.querySelectorAll('a[href*="item.php"]')].map((a) => norm(a.textContent)).find((n) => GREN.test(n)) || '';
     const all = seenAll();
     for (const k in all) if (Date.now() - all[k].t > 86400000) delete all[k];
     all[pid] = { t: Date.now(), g, b };
-    try { localStorage.setItem(SEEN, JSON.stringify(all)); } catch (e) {}
+    try { gwSet(SEEN, JSON.stringify(all)); } catch (e) {}
   }
   return {
     KEY, SEEN, parse, text, get,
@@ -1519,15 +1621,15 @@ var GW_ROSTER = (function () {
       return { t: x.t, g: x.g, b: x.b, v: l.length && l.every((z) => z.r) ? pair(l) : l.length ? null : { n: 'без оружия', s: '0', r: 0, t: '' } };
     },
     of: (name) => (get().by[nkey(name)] || { v: [] }).v,
-    set: (t) => { try { if (norm(t)) localStorage.setItem(KEY, t); else localStorage.removeItem(KEY); } catch (e) {} window.dispatchEvent(new Event('gw-roster')); },
+    set: (t) => { try { if (norm(t)) gwSet(KEY, t); else localStorage.removeItem(KEY); } catch (e) {} window.dispatchEvent(new Event('gw-roster')); },
   };
-})();
+}) || { KEY: 'gw_coord_roster', SEEN: 'gw_coord_seen', parse: () => ({ by: {}, bad: [] }), text: () => '', get: () => ({ by: {}, bad: [] }), of: () => [], seen: () => null, set() {} };   // запасное, если часть сломалась
 
 // ======================================================================
 // 27. Бой: бойцы на странице (общий разбор) и подсветка ярости
 // ======================================================================
 // GW_BT читает карточки бойцов своего боя (b.php) и наблюдения (warlog.php), ПК и мобильных.
-var GW_BT = (function () {
+var GW_BT = gwPart('Разбор боя', function () {
   'use strict';
   const FIGHT = /^\/b0\/b\.php/.test(location.pathname), WATCH = /^\/warlog\.php/.test(location.pathname);
   const HEAD = 'a[id^="userheader"]';
@@ -1555,8 +1657,9 @@ var GW_BT = (function () {
   const cards = (box) => (box ? [...box.querySelectorAll(HEAD)].map((a) => [a, cardOf(a, box)]) : []);
 
   function read(a, el) {
+    const bic = [...el.querySelectorAll('img[src*="battleicons/"]')].map((img) => [img.getAttribute('src'), img]);   // один проход по карточке
     const val = (icon) => {
-      const img = el.querySelector('img[src*="battleicons/' + icon + '.svg"]'), td = img && img.closest('td');
+      const hit = bic.find((x) => x[0].includes('battleicons/' + icon + '.svg')), td = hit && hit[1].closest('td');
       return td && td.nextElementSibling ? norm(td.nextElementSibling.textContent) : '';
     };
     const hp = /HP:\s*(\d+)\s*\/\s*(\d+)/.exec(norm(el.textContent)) || [];
@@ -1649,11 +1752,14 @@ var GW_BT = (function () {
   // Место входа: центр ± половина дальности, половинка — вправо (−5,5 → −5; 22,5 → 23). Сверено на 24 входах, 27.12.2026
   const spot = (c, side, r) => Math.floor(c + (side === 'red' ? -r : r) / 2 + 0.5);
   return { FIGHT, WATCH, norm, boxes, cards, read, teams, center, mapCenter, spot, figures };
-})();
+});
+gwPart('Разбор боя', function () {
+  if (GW_BT.FIGHT || (GW_BT.WATCH && !/Бой окончен/.test(document.body.textContent))) gwSee('карточки бойцов в бою', GW_BT.boxes().some((x) => GW_BT.cards(x).length));
+});
 
 // Ярость: у бойца меньше половины HP — получает бонус к урону. Огонёк у ника, оранжевая полоса слева;
 // в своём бою — ещё и в списке выбора цели, на схеме боя — огонёк над фигуркой.
-(function () {
+gwPart('Бой: бойцы на странице и подсветка ярости', function () {
   'use strict';
   if (!GW_SETTINGS.rageMark || !(GW_BT.FIGHT || GW_BT.WATCH)) return;
   const css = document.createElement('style');
@@ -1694,14 +1800,14 @@ var GW_BT = (function () {
   }
   paint();
   gwOnDom(paint, 0);
-})();
+});
 
 // ======================================================================
 // 4. Бой: в меню выбора цели своего NPC показываем расстояние от NPC до врага
 //    и HP врага (текущее/максимальное). Кого NPC не достаёт, те бледные, рядом — скольких шагов не хватает.
 //    Стоит после части 27: дальность оружия NPC берём из общего разбора карточек.
 // ======================================================================
-(function () {
+gwPart('Бой: в меню выбора цели своего NPC показываем расстояние от NPC до вра', function () {
   'use strict';
   if (!GW_SETTINGS.npcTargets) return;
   if (!/^\/(b0\/b\.php|warlog\.php)/.test(location.pathname)) return;
@@ -1800,8 +1906,8 @@ var GW_BT = (function () {
       td.style.cssText = 'font-size:8pt;white-space:nowrap;padding-left:5px;';
       const hp = hpOf(tuid);
       const icon = weaponIconOf(tuid);
-      td.innerHTML = (icon ? '<img src="' + icon.replace(/"/g, '') + '" width=14 height=14 style="vertical-align:-3px;margin-right:4px;">' : '') +
-                     (dist ? '<b>' + dist + '</b>' : '') + (lack > 0 ? ' <span style="color:#cc0000">−' + lack + '</span>' : '') +
+      td.innerHTML = (icon ? '<img src="' + gwEsc(icon) + '" width=14 height=14 style="vertical-align:-3px;margin-right:4px;">' : '') +
+                     (dist ? '<b>' + gwEsc(dist) + '</b>' : '') + (lack > 0 ? ' <span style="color:#cc0000">−' + lack + '</span>' : '') +
                      (hp ? ' <span class=opsm style="color:#669966">' + hp + '</span>' : '');
       tr.appendChild(td);
       if (lack > 0) {
@@ -1815,13 +1921,13 @@ var GW_BT = (function () {
   enhance();
   // Меню цели перегружается при каждом переключении режима NPC
   gwOnDom(enhance, 50);
-})();
+});
 
 // ======================================================================
 // 5. Наёмники: можно ли зайти (лог боя warlog.php) и подсветка списка боёв (war.php)
 // ======================================================================
 // Ничего не нажимает и не загружает: читает страницу и выводит плашки.
-(function () {
+gwPart('Наёмники: можно ли зайти и подсветка списка боёв', function () {
   'use strict';
   const ON_LIST = /\/war\.php$/.test(location.pathname);
   if (ON_LIST ? !GW_SETTINGS.mercsWarList : !(GW_SETTINGS.mercsLog || GW_SETTINGS.dynCenter || GW_SETTINGS.dcCoord)) return;
@@ -1862,12 +1968,17 @@ var GW_BT = (function () {
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const other = (side) => (side === 'red' ? 'blue' : 'red');
   const jget = (k, def) => { try { return JSON.parse(localStorage.getItem(k)) || def; } catch (e) { return def; } };
-  const jset = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* ignore */ } };
+  const jset = (k, v) => { try { gwSet(k, JSON.stringify(v)); } catch (e) { /* ignore */ } };
 
   // ---------- Память ----------
   const bid = new URLSearchParams(location.search).get('bid');
   function loadCache() {
-    const c = jget(CACHE_PREFIX + bid, null) || {};
+    let c = gwObj(jget(CACHE_PREFIX + bid, null));
+    const arr = Array.isArray, lists = (o) => o && arr(o.red) && arr(o.blue);
+    // запись другого вида (старая или испорченная) — начинаем бой заново
+    if (('red' in c && !lists(c)) || ('synds' in c && !lists(c.synds)) || ('joiners' in c && !arr(c.joiners)) ||
+        ['st', 'sides', 'disp'].some((k) => k in c && (!c[k] || typeof c[k] !== 'object'))) c = {};
+    for (const k of Object.keys(gwObj(c.sides))) if (c.sides[k] !== 'red' && c.sides[k] !== 'blue') delete c.sides[k];
     return Object.assign({
       start: false, obj: null, port: false, barIsland: null,
       red: [], blue: [], synds: { red: [], blue: [] },
@@ -2236,12 +2347,12 @@ var GW_BT = (function () {
     // (наш боец в сборной защите ничейного объекта — это не бой синдиката)
     const ourSide = ['red', 'blue'].find((sd) => c.synds[sd].includes(MY_SYND) && !(c.free && c.free[sd]));
     if (bid && !c.port && ourSide) {
-      try { if (!localStorage.getItem('gw_synd_bid_' + bid)) localStorage.setItem('gw_synd_bid_' + bid, String(Date.now())); } catch (e) { /* ignore */ }
+      try { if (!localStorage.getItem('gw_synd_bid_' + bid)) gwSet('gw_synd_bid_' + bid, String(Date.now())); } catch (e) { /* ignore */ }
       // Наша сторона уже закрыла наймов (например, на 1-м ходу) — передаём кнопке, чтобы она не появлялась:
       // при заходе на замену в логе боя (b.php) видны только последние ходы, и запрета там уже нет
       const st = c.st[ourSide];
       try {
-        if (st && st.closed) localStorage.setItem('gw_merc_closed_' + bid, String(Date.now()));
+        if (st && st.closed) gwSet('gw_merc_closed_' + bid, String(Date.now()));
         else if (st && !st.closed) localStorage.removeItem('gw_merc_closed_' + bid); // снова открыли
       } catch (e) { /* ignore */ }
     }
@@ -2521,14 +2632,14 @@ var GW_BT = (function () {
   });
   if (pcLog) mo.observe(pcLog, { childList: true, subtree: true });
   ['left_users_block0', 'right_users_block0', 'battle_area_block0'].forEach((id) => { const el = document.getElementById(id); if (el) mo.observe(el, { childList: true }); });
-})();
+});
 
 // ======================================================================
 // 6. Аренда с базы: красная плашка «Верни БелАЗ» рядом с HP на всех страницах
 // ======================================================================
 // Состояние берётся со страницы базы синдиката: если БелАЗ есть в списке
 // «Или вернуть арендованный предмет» — он у тебя; если нет — вернул.
-(function () {
+gwPart('Аренда с базы: красная плашка «Верни БелАЗ» рядом с HP на всех страниц', function () {
   'use strict';
   if (!GW_SETTINGS.rentAlert) return;
 
@@ -2540,7 +2651,7 @@ var GW_BT = (function () {
   const watchName = (t) => (WATCH.find((w) => t.toLowerCase().indexOf(w.toLowerCase()) !== -1) || t);
 
   const get = () => { try { return JSON.parse(localStorage.getItem(KEY)); } catch (e) { return null; } };
-  const set = (v) => { try { localStorage.setItem(KEY, JSON.stringify(v)); } catch (e) {} };
+  const set = (v) => { try { gwSet(KEY, JSON.stringify(v)); } catch (e) {} };
   const del = () => { try { localStorage.removeItem(KEY); } catch (e) {} };
 
   // ---- Где взять базу для ссылки: из меню игры («База синдиката #3965») ----
@@ -2644,14 +2755,14 @@ var GW_BT = (function () {
   render();
   // Вернул в другой вкладке — плашка пропадает и здесь
   window.addEventListener('storage', (e) => { if (e.key === KEY) render(); });
-})();
+});
 
 // ======================================================================
 // 7. Складские рейды: показываем только выбранные типы (вкладки)
 // ======================================================================
 // Вкладка остаётся видна, если она выбрана, открыта сейчас или в ней есть
 // объекты в разработке — «Теневой бизнес (2)». Ничего не выбрано — видно всё.
-(function () {
+gwPart('Складские рейды: показываем только выбранные типы', function () {
   'use strict';
   if (!GW_SETTINGS.opsFamFilter) return;
   if (!location.pathname.startsWith('/ops.php')) return;
@@ -2668,7 +2779,7 @@ var GW_BT = (function () {
   const busy = (a) => /\(\d+\)\s*$/.test(a.textContent); // есть объекты в разработке
   let chosen;
   try { chosen = new Set(JSON.parse(localStorage.getItem(KEY)) || []); } catch (e) { chosen = new Set(); }
-  const save = () => { try { localStorage.setItem(KEY, JSON.stringify([...chosen])); } catch (e) {} };
+  const save = () => { try { gwSet(KEY, JSON.stringify([...chosen])); } catch (e) {} };
   let edit = false;
 
   const css = document.createElement('style');
@@ -2751,7 +2862,7 @@ var GW_BT = (function () {
   // Игра подменила вкладки после действия — применяем фильтр заново
   // (следим только за составом вкладок; наши правки стилей наблюдатель не будит)
   new MutationObserver(apply).observe(bar, { childList: true });
-})();
+});
 
 // ======================================================================
 // 8. Бой: подсветка целей под «кровотечением»
@@ -2764,7 +2875,7 @@ var GW_BT = (function () {
 // все экземпляры — во всплывающей подсказке. Тип оружия стрелка: иконка в строке оружия (мобильная карточка),
 // иначе название оружия из лога, фигурка на схеме, первая иконка карточки (на ПК это прокачанный навык, а не оружие).
 // GW_BLEED(uid) — готовые капли для сводки координатора.
-var GW_BLEED = (function () {
+var GW_BLEED = gwPart('Бой: подсветка целей под «кровотечением»', function () {
   'use strict';
   if (!GW_SETTINGS.bleedMark) return;
   const WATCH = /^\/warlog\.php/.test(location.pathname);
@@ -2779,7 +2890,7 @@ var GW_BLEED = (function () {
   const HEAD_RE = /в\s+(голов|лоб|реп|башк|череп|макушк|затыл|висок|виск|лиц|морд|глаз|нос|челюст|ух)/i;
   const norm = (t) => (t || '').replace(/ /g, ' ').replace(/\s+/g, ' ').trim();
   const jget = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) || d; } catch (e) { return d; } };
-  const jset = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
+  const jset = (k, v) => { try { gwSet(k, JSON.stringify(v)); } catch (e) {} };
 
   // старые бои чистим раз в загрузку (и общий словарь «оружие → тип» из версии 3.5 — он не нужен)
   try {
@@ -2881,15 +2992,16 @@ var GW_BLEED = (function () {
   // ---- Разбор лога ----
   let sd = sides();
   function scan() {
-    const st = jget(KEY, { t: 0 });
-    st.t = Date.now();
+    const st = gwObj(jget(KEY, { t: 0 })), was = JSON.stringify([st.inst, st.team]);
+    for (const k of ['inst', 'team']) {                  // чужой вид записи не разбираем
+      st[k] = gwObj(st[k]);
+      for (const n of Object.keys(st[k])) { const v = st[k][n]; if (!v || typeof v !== 'object' || (k === 'inst' && (typeof v.n !== 'string' || !gwNum(v.turn)))) delete st[k][n]; }
+    }
     // Экземпляры: ключ «ход|стрелок|цель|выстрел#N» → {n: цель, turn}. Ключ стабилен между
     // разборами одного и того же лога, поэтому повторный разбор не удваивает экземпляры.
     delete st.hits; // формат до версии 4.1: один ход на цель
-    st.inst = st.inst || {};
     const seenKeys = {};
     // Запоминаем бойцов: сторона и оружие. Выбывший пропадает из списка, а его попадания ещё в логе
-    st.team = st.team || {};
     // В своём бою A — «друзья», в наблюдении A — левая сторона. Если наша команда справа, при переходе
     // стороны меняются местами: переворачиваем и запомненных выбывших, иначе убитый окажется «союзником»
     // своей цели и его последние попадания потеряются. Направление узнаём по тем, кто ещё в списках.
@@ -2922,9 +3034,7 @@ var GW_BLEED = (function () {
       const inner = pre.slice(open + 1, close);
       const innerText = norm(inner.replace(/<[^>]+>/g, ''));
       if (!/<i>/i.test(inner) && !HEAD_RE.test(innerText)) continue; // нет ни крита, ни головы
-      const div = document.createElement('div');
-      div.innerHTML = pre.slice(0, open);
-      const bs = [...div.querySelectorAll('b')].map((b) => norm(b.textContent)).filter(Boolean);
+      const bs = [...gwFrag(pre.slice(0, open)).querySelectorAll('b')].map((b) => norm(b.textContent)).filter(Boolean);
       if (bs.length < 2) continue;
       const shooter = st.team[bs[0]], target = st.team[bs[bs.length - 1]];
       if (!shooter || !target || shooter.s === target.s) continue;
@@ -2940,7 +3050,8 @@ var GW_BLEED = (function () {
     const cur = currentTurn(maxTurn);
     // истёкшие экземпляры больше не нужны
     for (const [k, v] of Object.entries(st.inst)) if (v.turn + DURATION < cur) delete st.inst[k];
-    jset(KEY, st);
+    // пишем, только если что-то изменилось (и раз в 10 минут — чтобы запись не сочли старой)
+    if (JSON.stringify([st.inst, st.team]) !== was || !(Date.now() - gwNum(st.t) < 600000)) { st.t = Date.now(); jset(KEY, st); }
     return { st, cur };
   }
 
@@ -3027,7 +3138,7 @@ var GW_BLEED = (function () {
     paint();
   }, 80, true);
   return (uid) => (left[uid] ? { tip: tip(left[uid]), html: drops(left[uid]) } : null);
-})();
+});
 
 // ======================================================================
 // 9. Экономическая статистика (statlist.php): где продать / где купить
@@ -3038,7 +3149,7 @@ var GW_BLEED = (function () {
 // Красный [G] — сектор, где ты сейчас; оранжевый — соседние. Порядок: сначала свой сектор,
 // потом соседние (по цене, при равной цене — по сектору, чтобы один сектор шёл подряд),
 // потом остальное. Цена внутри групп — как у игры. Сортируется только открытая страница.
-(function () {
+gwPart('Экономическая статистика: где продать / где купить', function () {
   'use strict';
   if (!location.pathname.startsWith('/statlist.php')) return;
   const PRICE_RE = /\$\s*([\d,]+)/;
@@ -3097,7 +3208,7 @@ var GW_BLEED = (function () {
         for (const v of ['G', 'Z', 'all']) {
           g.bar.append(link(v === 'all' ? 'все' : v, island === v, () => {
             island = v;
-            try { localStorage.setItem(KEY, v); } catch (e) {}
+            try { gwSet(KEY, v); } catch (e) {}
             apply();
           }));
         }
@@ -3177,14 +3288,14 @@ var GW_BLEED = (function () {
       }
     });
   }
-})();
+});
 
 // ======================================================================
 // 10. Чат: кнопка «автопрокрутка вкл / выкл»
 // ======================================================================
 // Игра при каждом обновлении чата прокручивает его вниз. Кнопка рядом с полем ввода
 // (⇣ — прокрутка включена, ⏸ — выключена) запрещает это: чат остаётся там, где ты читаешь.
-(function () {
+gwPart('Чат: кнопка «автопрокрутка вкл / выкл»', function () {
   'use strict';
   if (!GW_SETTINGS.chatScroll) return;
   const tl = document.getElementById('chattimeline');
@@ -3235,7 +3346,7 @@ var GW_BLEED = (function () {
     e.preventDefault();
     e.stopPropagation();
     paused = !paused;
-    try { localStorage.setItem(KEY, paused ? '1' : '0'); } catch (e2) {}
+    try { gwSet(KEY, paused ? '1' : '0'); } catch (e2) {}
     if (paused) userTop = getTop();
     else setTop(tl.scrollHeight); // включили — сразу к свежим сообщениям
     show();
@@ -3244,7 +3355,7 @@ var GW_BLEED = (function () {
   const sayTd = say.closest('td');
   if (sayTd && sayTd.parentNode) sayTd.parentNode.insertBefore(td, sayTd.nextSibling);
   else say.after(td);
-})();
+});
 
 // ======================================================================
 // 11. Поля сумм денег: подсказка с разделителями тысяч
@@ -3252,7 +3363,7 @@ var GW_BLEED = (function () {
 // Перевод денег, доска объявлений, счёт и продажа недвижимости и т.п.: рядом с полем
 // показываем введённую сумму как «1 250 000». Само значение поля не меняем — игра
 // получает обычное число (в числовые поля пробел и не вписать).
-(function () {
+gwPart('Поля сумм денег: подсказка с разделителями тысяч', function () {
   'use strict';
   if (!GW_SETTINGS.moneyHint) return;
 
@@ -3288,7 +3399,7 @@ var GW_BLEED = (function () {
   scan();
   // формы, подгруженные без перезагрузки страницы
   gwOnDom(scan, 150);
-})();
+});
 
 // ======================================================================
 // 12. Внешние ссылки
@@ -3298,7 +3409,7 @@ var GW_BLEED = (function () {
 //   становятся ссылками на графики top-chart.php (rid 11/12/13/19), как у уровней в самой игре:
 //   открываются окошком игры. ID — того персонажа, чья страница открыта (на главной — свой).
 // Ничего не загружается само: окно или вкладка открываются только по нажатию.
-(function () {
+gwPart('Внешние ссылки', function () {
   'use strict';
   if (!GW_SETTINGS.extLinks) return;
   const path = location.pathname;
@@ -3383,7 +3494,7 @@ var GW_BLEED = (function () {
   scan();
   // главная на ПК подгружает вкладки без перезагрузки
   gwOnDom(scan, 200);
-})();
+});
 
 // ======================================================================
 // 14. Outland: подсветка лута и покемонов (по мотивам MEGA COLORED OUTLAND, _InviS_ и Mr.Bonanno)
@@ -3394,7 +3505,7 @@ var GW_BLEED = (function () {
 // Настройки — ссылка «⚙ Подсветка лута и покемонов» под галочками («Поднимать все предметы» и т.д.),
 // по нажатию открывается всплывающее окно настроек; хранятся в localStorage gw_outland.
 // Старый скрипт MEGA COLORED OUTLAND лучше выключить, чтобы не раскрашивали оба.
-(function () {
+gwPart('Outland: подсветка лута и покемонов', function () {
   'use strict';
   if (!GW_SETTINGS.outlandColors) return;
   if (!/^\/walk(\.\w+)?\.php$/.test(location.pathname)) return;
@@ -3484,10 +3595,12 @@ var GW_BLEED = (function () {
     const byColor = new Map();
     const add = (f, c) => {
       if (!byColor.has(c)) byColor.set(c, []);
-      for (const p of PATHS) byColor.get(c).push(`img[src$="${p}${f.replace(/"/g, '')}"]`);
+      for (const p of PATHS) byColor.get(c).push(`img[src$="${p}${f}"]`);
     };
-    for (const f in cfg.items) if (cfg.items[f].on) add(f, cfg.items[f].c);
-    for (const c of cfg.custom) if (c.on && c.f) add(c.f, c.c);
+    // имя файла и цвет попадают в CSS: берём только то, что похоже на имя файла и на цвет
+    const okFile = (f) => /^[\w.-]+\.(gif|png|jpg)$/i.test(f), okColor = (c) => /^#[0-9a-f]{3,8}$/i.test(c);
+    for (const f in cfg.items) if (cfg.items[f] && cfg.items[f].on && okFile(f) && okColor(cfg.items[f].c)) add(f, cfg.items[f].c);
+    for (const c of cfg.custom) if (c && c.on && okFile(c.f) && okColor(c.c)) add(c.f, c.c);
     const b = Math.max(1, Math.min(4, +cfg.border || 2));
     const css = [...byColor].map(([c, sels]) => sels.join(',') +
       `{box-sizing:border-box!important;border:${b}px solid ${c}!important;` +
@@ -3502,7 +3615,15 @@ var GW_BLEED = (function () {
   const alignStyle = document.createElement('style');
   (document.head || document.documentElement).appendChild(alignStyle);
   let alignCss = null;
+  // Замер положения карты заставляет браузер пересчитать страницу, поэтому делаем его прямо перед отрисовкой кадра:
+  // там этот пересчёт всё равно нужен. Несколько вызовов подряд дают один замер.
+  let alignFrame = 0;
   function align() {
+    if (alignFrame) return;
+    if (!window.requestAnimationFrame || document.hidden) { alignNow(); return; }
+    alignFrame = window.requestAnimationFrame(() => { alignFrame = 0; alignNow(); });
+  }
+  function alignNow() {
     const map = document.getElementById('pda_walking_table');
     let css = '';
     if (map && cfg.align) {
@@ -3633,7 +3754,7 @@ var GW_BLEED = (function () {
   function store() {
     if (!storeTimer) return;
     clearTimeout(storeTimer); storeTimer = 0;
-    try { localStorage.setItem(KEY, JSON.stringify(cfg)); } catch (e) {}
+    try { gwSet(KEY, JSON.stringify(cfg)); } catch (e) {}
   }
   function applyAll() { frame = 0; prep(); applyLoot(); align(); scan(); previews.forEach(f => f()); }
   function save() {
@@ -3860,7 +3981,7 @@ var GW_BLEED = (function () {
   // ссылку сразу, до отрисовки кадра. Повтор через 60 мс — страховка; если всё уже раскрашено, он ничего не делает.
   let again = 0;
   gwOnDom(() => { onStep(); clearTimeout(again); again = setTimeout(onStep, 60); }, 0);
-})();
+});
 
 // ======================================================================
 // 16. Outland: счётчик боёв в ручном режиме (без навигатора)
@@ -3873,7 +3994,7 @@ var GW_BLEED = (function () {
 // Ниже — «Убито покемонов: одиночных, двойных, тройных»: сколько таких групп побеждено за те же сутки. Сколько их было,
 // берём из строки начала боя («A [Superb], B [Superb] vs …»); проигранные бои сюда не входят.
 // Сутки — по серверному времени (UTC+3). Хранится в localStorage gw_ofights_<ID>, у каждого персонажа свой.
-(function () {
+gwPart('Outland: счётчик боёв в ручном режиме', function () {
   'use strict';
   if (!GW_SETTINGS.outlandFights) return;
   const path = location.pathname;
@@ -3896,7 +4017,7 @@ var GW_BLEED = (function () {
   function save(s) {
     const ids = Object.keys(s.nav);                    // бои навигатора — только последние 500
     if (ids.length > 500) ids.sort((a, b) => s.nav[a] - s.nav[b]).slice(0, ids.length - 500).forEach((k) => delete s.nav[k]);
-    try { localStorage.setItem(KEY, JSON.stringify(s)); } catch (e) {}
+    try { gwSet(KEY, JSON.stringify(s)); } catch (e) {}
   }
 
   // Покемона узнаём по пометке после ника: «Saagsund [Superb]» (у людей там уровень, у NPC — [NPC]).
@@ -3957,6 +4078,7 @@ var GW_BLEED = (function () {
     return;
   }
 
+  let seen = false;
   // Outland: запомнить бои навигатора из списка и показать счётчик
   function run() {
     if (document.getElementById('gwofights')) return;
@@ -3970,6 +4092,7 @@ var GW_BLEED = (function () {
     const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     let node = null;
     while (w.nextNode()) if (/Предметов с собой/.test(w.currentNode.nodeValue)) { node = w.currentNode; break; }
+    if (!seen) { seen = true; gwSee('строка «Предметов с собой» в Outland', !!node); }
     if (!node) return;
     const line = document.createElement('span');
     line.id = 'gwofights';
@@ -3993,13 +4116,13 @@ var GW_BLEED = (function () {
   }
   run();
   gwOnDom(run, 0);   // после шага страница рисуется заново
-})();
+});
 
 // ======================================================================
 // 16а. В пути: ссылка на гольф
 // ======================================================================
 // На странице «Вы находитесь в пути» есть список «Во время движения доступны» — добавляем в него гольф.
-(function () {
+gwPart('В пути: ссылка на гольф', function () {
   'use strict';
   if (!GW_SETTINGS.moveGolf || !/^\/map\b/.test(location.pathname)) return;   // адрес бывает разный: map.move.php, map.moving.php
   const head = [...document.querySelectorAll('td')].find((td) => !td.querySelector('td') && /Во время движения доступны/.test(td.textContent));
@@ -4012,14 +4135,14 @@ var GW_BLEED = (function () {
   td.append('\u00a0\u00a0', a);
   tr.append(td);
   last.after(tr);
-})();
+});
 
 // ======================================================================
 // 17. Outland: пробел на итоге боя — вернуться на карту
 // ======================================================================
 // Как игровое Ctrl+Enter на той же странице: переход по адресу кнопки «Вернуться на карту».
 // Работает только от настоящего нажатия пробела и не мешает вводу текста в поля.
-(function () {
+gwPart('Outland: пробел на итоге боя — вернуться на карту', function () {
   'use strict';
   if (!GW_SETTINGS.outlandSpace || location.pathname !== '/warlog.php') return;
   document.addEventListener('keydown', (e) => {
@@ -4032,7 +4155,7 @@ var GW_BLEED = (function () {
     e.preventDefault();
     location.href = a.href;
   }, true);
-})();
+});
 
 // ======================================================================
 // 18. Навигатор: время до полной зарядки
@@ -4041,7 +4164,7 @@ var GW_BLEED = (function () {
 // Outland: «Заряд навигатора: 3108/4560 [68%]» → « — до полной 2:44».
 // Время Ч:ММ = (максимум − заряд) / скорость, скорость — в настройках (по умолчанию 9 ед/мин).
 // В подсказке — во сколько зарядится. Пересчёт раз в 30 секунд и после шага в Outland.
-(function () {
+gwPart('Навигатор: время до полной зарядки', function () {
   'use strict';
   if (!GW_SETTINGS.navCharge) return;
   const path = location.pathname;
@@ -4087,14 +4210,14 @@ var GW_BLEED = (function () {
   run();
   setInterval(run, 30000);
   if (isWalk) gwOnDom(() => { if (!document.getElementById('gwnavt')) run(); }, 0);
-})();
+});
 
 // ======================================================================
 // 19. Свой NPC: шестерёнка со ссылкой на его настройки
 // ======================================================================
 // На странице своего NPC (info.php?id=…) рядом с именем и HP — ⚙ (и пункт в «Действия»), ведёт на
 // /info.edit.php?npc_id=ID&nid=ID&. Свой — если он в списке твоих NPC или в «Статус: NPC из команды» стоишь ты.
-(function () {
+gwPart('Свой NPC: шестерёнка со ссылкой на его настройки', function () {
   'use strict';
   if (!GW_SETTINGS.npcGear || location.pathname !== '/info.php') return;
   const id = (location.search.match(/[?&]id=(\d+)/) || [])[1];
@@ -4127,14 +4250,14 @@ var GW_BLEED = (function () {
     tr.appendChild(td);
     first.parentNode.appendChild(tr);
   }
-})();
+});
 
 // ======================================================================
 // 20. Outland: бункер — «позвать синдикат» по умолчанию снята
 // ======================================================================
 // В форме «Напасть на бункер» игра ставит галочку «позвать синдикат #…». Снимаем её один раз
 // при появлении формы; если поставить её вручную, скрипт больше не трогает. Форму не отправляем.
-(function () {
+gwPart('Outland: бункер — «позвать синдикат» по умолчанию снята', function () {
   'use strict';
   if (!GW_SETTINGS.bunkerNoSynd || !/^\/walk(\.\w+)?\.php$/.test(location.pathname)) return;
   const done = new WeakSet();
@@ -4147,14 +4270,14 @@ var GW_BLEED = (function () {
   }
   run();
   gwOnDom(run, 0);   // после шага страница рисуется заново
-})();
+});
 
 // ======================================================================
 // 22. База синдиката: «Положить / Вернуть» над списком склада
 // ======================================================================
 // Формы «Положить» и «Вернуть» стоят после длинного списка склада. Переносим их
 // блок (те же формы целиком, ничего не отправляем) сразу под заголовок «Склад базы» с фильтрами.
-(function () {
+gwPart('База синдиката: «Положить / Вернуть» над списком склада', function () {
   'use strict';
   if (!GW_SETTINGS.baseStoreTop || location.pathname !== '/object.php') return;
   const st = document.getElementById('base_storage');
@@ -4163,7 +4286,7 @@ var GW_BLEED = (function () {
   const head = st && (st.querySelector('#filter_all_td') || {}).closest && st.querySelector('#filter_all_td').closest('table');
   if (!box || !head || box === head || head.nextElementSibling === box) return;
   head.after(box);
-})();
+});
 
 // ======================================================================
 // 24. Outland: где работаешь, когда зарплата и во сколько конец работы
@@ -4177,7 +4300,7 @@ var GW_BLEED = (function () {
 // Зарплата и бонусы за час работы приходят раз в час в одну и ту же минуту — храним минуту по объектам.
 // Если после устройства главную не открывали, конец считаем от нажатия «Работать N часов» и пишем с «≈».
 // Время — игровое (UTC+3), как в шапке Outland. Хранится в localStorage gw_job, у каждого персонажа своё.
-(function () {
+gwPart('Outland: где работаешь, когда зарплата и во сколько конец работы', function () {
   'use strict';
   if (!GW_SETTINGS.outlandJob) return;
   const path = location.pathname;
@@ -4202,7 +4325,7 @@ var GW_BLEED = (function () {
     // at — когда запись изменилась: по нему облако выбирает, на каком устройстве данные свежее
     const was = load().job[me], j = s.job[me], bare = (x) => JSON.stringify(Object.assign({}, x, { at: 0 }));
     if (j) j.at = was && bare(was) === bare(j) ? was.at || 0 : Date.now();
-    try { localStorage.setItem(KEY, JSON.stringify(s)); } catch (e) {}
+    try { gwSet(KEY, JSON.stringify(s)); } catch (e) {}
   }
   // ближайшая выдача: зарплата раз в час в минуту min
   const nextPay = (min) => {
@@ -4424,13 +4547,13 @@ var GW_BLEED = (function () {
   run();
   gwOnDom(run, 0);                // после шага страница рисуется заново
   setInterval(run, 20000);
-})();
+});
 
 // ======================================================================
 // 23. База синдиката: список «Вы можете положить» в обратном порядке
 // ======================================================================
 // Переставляем пункты выпадающего списка задом наперёд (последний — первым). Форму не отправляем.
-(function () {
+gwPart('База синдиката: список «Вы можете положить» в обратном порядке', function () {
   'use strict';
   if (!GW_SETTINGS.basePutReverse || location.pathname !== '/object.php') return;
   const sel = document.querySelector('form select[name=putitem]');
@@ -4440,7 +4563,7 @@ var GW_BLEED = (function () {
   opts.reverse().forEach((o) => sel.appendChild(o));
   sel.dataset.gwrev = '1';
   if (chosen) chosen.selected = true; else sel.selectedIndex = 0;
-})();
+});
 
 // ======================================================================
 // 25. Магазины: избранные предметы — наверху отдела
@@ -4451,7 +4574,7 @@ var GW_BLEED = (function () {
 // неважно, как отдел отсортирован. Снял звёздочку — карточка возвращается на своё место.
 // Карточку переставляем целиком, вместе с формой «Купить»; сами ничего не нажимаем и не отправляем.
 // Хранится в localStorage gw_shop_fav — список кодов предметов.
-(function () {
+gwPart('Магазины: избранные предметы — наверху отдела', function () {
   'use strict';
   if (!GW_SETTINGS.shopFav || !/^\/s?shopc?\.php$/.test(location.pathname)) return;
   // Раздел «PTS» магазина синдиката устроен иначе — его не трогаем (текущий раздел в меню выделен жирным)
@@ -4473,6 +4596,7 @@ var GW_BLEED = (function () {
     const head = top && (top.querySelector('a[itemtype]') || top.querySelector('b'));
     if (pic && head) cards.push({ id: /item_id=([^#]+)/.exec(pic.getAttribute('href'))[1], head, top, table: top.closest('table') });
   }
+  gwSee('карточки предметов в магазине', cards.length > 0);
   const tops = new Set(cards.map((c) => c.top));
   for (const c of cards) {
     if (cards.filter((x) => x.table === c.table).length < 2) { c.nodes = [c.table]; continue; }
@@ -4539,7 +4663,7 @@ var GW_BLEED = (function () {
       e.stopPropagation();
       const list = load(), i = list.indexOf(c.id);
       if (i < 0) list.push(c.id); else list.splice(i, 1);
-      try { localStorage.setItem(KEY, JSON.stringify(list)); } catch (x) {}
+      try { gwSet(KEY, JSON.stringify(list)); } catch (x) {}
       // карточка уезжает — следующую оставляем на том же месте экрана, чтобы список не прыгал
       const near = now[now.indexOf(c) + 1] || now[now.indexOf(c) - 1];
       const top = near.head.getBoundingClientRect().top;
@@ -4554,14 +4678,14 @@ var GW_BLEED = (function () {
     const a = document.getElementsByName(decodeURIComponent(location.hash.slice(1)))[0];
     if (a) a.scrollIntoView();
   }
-})();
+});
 
 // ======================================================================
 // 25а. Магазины: описания предметов свёрнуты
 // ======================================================================
 // Прячем только блок «Описание:», характеристики и кнопки остаются. Нажатие на ⓘ у названия показывает описание одного предмета.
 // У телефона и ПК отдельные галочки: настройки могут синхронизироваться между устройствами, а нужны на них разные.
-(function () {
+gwPart('Магазины: описания предметов свёрнуты', function () {
   'use strict';
   if (!/^\/s?shopc?\.php$/.test(location.pathname)) return;
   if (!(document.getElementById('pdanavybar') ? GW_SETTINGS.shopDescMob : GW_SETTINGS.shopDescPc)) return;
@@ -4611,7 +4735,7 @@ var GW_BLEED = (function () {
     const a = document.getElementsByName(decodeURIComponent(location.hash.slice(1)))[0];
     if (a) a.scrollIntoView();
   }
-})();
+});
 
 // ======================================================================
 // 26. Бой (ПК): своя карточка — первая в списке союзников
@@ -4619,7 +4743,7 @@ var GW_BLEED = (function () {
 // На мобильной игра и сама ставит тебя первым, а на ПК ты стоишь среди остальных по номеру.
 // Свой бой (b.php) — колонка «Друзья», лог боя (warlog.php) — колонка твоей команды.
 // Карточка только переезжает внутри своей колонки: номер и содержимое прежние, форму хода не трогаем.
-(function () {
+gwPart('Бой (ПК): своя карточка — первая в списке союзников', function () {
   'use strict';
   if (!GW_SETTINGS.myCardTop || !GW_ME.id) return;
   const FIGHT = /^\/b0\/b\.php/.test(location.pathname);
@@ -4637,14 +4761,14 @@ var GW_BLEED = (function () {
   }
   lift();
   gwOnDom(lift, 0);                // колонки обновляются по ходу боя
-})();
+});
 
 // ======================================================================
 // 28. Режим координатора: сводка по командам, сбор приказа, замены
 // ======================================================================
 // Включается галочкой в настройках (по умолчанию выключен). Плашки наёмников и расчёт «при входе» для себя
 // в этом режиме скрыты. Скрипт ничего не отправляет: готовый приказ только подставляется в поле чата.
-(function () {
+gwPart('Режим координатора: сводка по командам, сбор приказа, замены', function () {
   'use strict';
   if (!GW_SETTINGS.dcCoord || !(GW_BT.FIGHT || GW_BT.WATCH)) return;
   const FIGHT = GW_BT.FIGHT, norm = GW_BT.norm;
@@ -4653,7 +4777,7 @@ var GW_BLEED = (function () {
   const PDA = !!(document.getElementById('friends_list_div') || document.getElementById('left_list_div'));
 
   const jget = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) || d; } catch (e) { return d; } };
-  const jset = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
+  const jset = (k, v) => { try { gwSet(k, JSON.stringify(v)); } catch (e) {} };
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const key = (s) => norm(s).replace(/\s*\[NPC\]$/i, '').replace(/ё/g, 'е').toLowerCase();
   const nick = (s) => norm(s).replace(/\s*\[NPC\]$/i, '');
@@ -4687,11 +4811,33 @@ var GW_BLEED = (function () {
       if (/^gw_coord_\d+$/.test(k || '') && k !== MEM && Date.now() - (jget(k, {}).t || 0) > 2 * 86400000) localStorage.removeItem(k);
     }
   } catch (e) {}
-  const mem = Object.assign({ sk: {}, ord: [], from: 0, side: '' }, jget(MEM, {}));
+  // Память боя приводим к ожидаемому виду: числа — числа, строки — строки
+  const str = (x) => typeof x === 'string';
+  const mem = ((m) => {
+    const sk = {};
+    for (const w of Object.keys(gwObj(m.sk))) {
+      if (w === '__proto__') continue;
+      sk[w] = {};
+      for (const k of Object.keys(gwObj(m.sk[w]))) if (k !== '__proto__' && gwNum(m.sk[w][k])) sk[w][k] = gwNum(m.sk[w][k]);
+    }
+    const ord = (Array.isArray(m.ord) ? m.ord : []).filter((o) => o && str(o.w) && str(o.e)).map((o) => ({ t: gwNum(o.t), w: o.w, e: o.e, n: gwNum(o.n) }));
+    const out = { sk, ord, from: gwNum(m.from), side: m.side === 'red' || m.side === 'blue' ? m.side : '' };
+    if (gwNum(m.t)) out.t = m.t;
+    return out;
+  })(gwObj(jget(MEM, {})));
   let memRaw = JSON.stringify(mem);
   function saveMem() { const r = JSON.stringify(mem); if (r === memRaw) return; mem.t = Date.now(); memRaw = JSON.stringify(mem); jset(MEM, mem); }
-  const ui = Object.assign({ open: !PDA, full: !PDA, sort: 'num' }, jget(UI, {}));
-  const sel = Object.assign({ who: [], tgt: '', gunSk: '', comSk: '', plan: [] }, (() => { try { return JSON.parse(sessionStorage.getItem(SEL)); } catch (e) { return null; } })() || {});
+  const ui = Object.assign({ open: !PDA, full: !PDA, sort: 'num' }, gwObj(jget(UI, {})));
+  ui.open = !!ui.open; ui.full = !!ui.full; if (!str(ui.sort)) ui.sort = 'num';
+  const sel = Object.assign({ who: [], tgt: '', gunSk: '', comSk: '', plan: [] }, (() => { try { return gwObj(JSON.parse(sessionStorage.getItem(SEL))); } catch (e) { return null; } })() || {});
+  sel.who = (Array.isArray(sel.who) ? sel.who : []).filter(str);
+  for (const k of ['tgt', 'gunSk', 'comSk']) if (!str(sel[k])) sel[k] = '';
+  sel.plan = (Array.isArray(sel.plan) ? sel.plan : []).filter((p) => p && str(p.id) && str(p.name)).map((p) => {
+    const o = { id: p.id, name: p.name, foe: !!p.foe, r: typeof p.r === 'number' && isFinite(p.r) ? p.r : null };
+    if (gwNum(p.far)) o.far = p.far;
+    if (str(p.w)) o.w = p.w;
+    return o;
+  });
   const saveSel = () => { try { sessionStorage.setItem(SEL, JSON.stringify(sel)); } catch (e) {} };
 
   // ---------- Лог ----------
@@ -4717,11 +4863,10 @@ var GW_BLEED = (function () {
       segs.push([t, g]);
     }
     const act = {};
-    const div = document.createElement('div');
     for (const [t, g] of segs) {
       const last = t === max && /(стрел|метил|целил|палил|пропускает ход|взорвал|активирует|запустил|закрывает)/.test(g);
       if (!last && !/showtitle/.test(g)) continue;
-      div.innerHTML = g;
+      const div = gwFrag(g);
       const bs = [...div.querySelectorAll('b')].filter((b) => !b.closest('.warlog_damage')).map((b) => norm(b.textContent));
       if (!bs.length) continue;
       const sp = div.querySelector('span[title]');
@@ -4742,9 +4887,8 @@ var GW_BLEED = (function () {
   function declared() {
     const box = document.getElementById('current_turn_div'), out = {};
     if (!box) return out;
-    const div = document.createElement('div');
     for (const g of box.innerHTML.split(/<br\s*\/?>/i)) {
-      div.innerHTML = g;
+      const div = gwFrag(g);
       const m = /^(.+?):\s/.exec(norm(div.textContent) + ' ');
       if (!m) continue;
       const n = /»\s*(\d+)\./.exec(norm(div.textContent));
@@ -4758,7 +4902,8 @@ var GW_BLEED = (function () {
   function readAll() {
     const tm = GW_BT.teams();
     let [a, b] = tm;
-    const cache = jget('gwMerc_' + bid, {}), sy = cache.synds || {};
+    const cache = gwObj(jget('gwMerc_' + bid, {})), sy = gwObj(cache.synds);
+    for (const k of Object.keys(sy)) if (!Array.isArray(sy[k])) delete sy[k];
     let side, fixed = true;
     if (FIGHT) {
       const p = (l) => { const x = l.map((f) => f.pos).filter((v) => v !== null); return x.reduce((s, v) => s + v, 0) / (x.length || 1); };
@@ -4779,8 +4924,9 @@ var GW_BLEED = (function () {
     if (FIGHT) up = c === calc;
     for (const f of a.concat(b)) { f.k = key(f.name); f.line = c === null || f.pos === null ? null : Math.abs(f.pos - c); f.sk = mem.sk[f.k] || {}; }
     // дальности бойцов запоминаем: у ожидающих замены оружие не видно
-    const rng = jget(RNG, {});
+    const rng = gwObj(jget(RNG, {}));
     let ch = false;
+    for (const k of Object.keys(rng)) if (!Array.isArray(rng[k]) || typeof rng[k][0] !== 'number' || !str(rng[k][1] || '')) { delete rng[k]; ch = true; }
     for (const f of a.concat(b)) if (f.enter !== null) {
       const k = 'u' + f.id, v = [f.enter, f.guns.map((g) => g.n).join(' + ')];
       if (rng[k] && rng[k].join() === v.join()) continue;
@@ -5147,7 +5293,7 @@ var GW_BLEED = (function () {
       return '<tr><td class="gi">' + (g && GUN[g.t] ? '<img src="https://images.gwars.io/i/wargroup/skill_combat_' + g.t + '.svg" width="15" height="15" alt="" title="' + esc(GUN[g.t]) + '">' : '') + '</td>' +
         '<td style="text-align:left"><a href="/info.php?id=' + x.id + '" target="_blank" rel="noopener" title="Открыть страницу персонажа">' + (s ? '' : '<u>') + '<b>' + esc(nick(x.name)) + '</b>' + (s ? '' : '</u>') + '</a></td>' +
         '<td style="text-align:left;width:99%;white-space:normal">' + (s ? esc([...new Set(s.g)].join(' + ') || 'без оружия') + (g && s.g.length ? ' <b>' + (g.far ? g.r + '–' + g.far : g.r) + '</b>' : '') + (s.b ? ' <span class="mut">· ' + esc(s.b) + '</span>' : '') : '<span class="mut">' + (esc(GW_ROSTER.of(x.name).map((v) => (v.s && v.s !== '0' ? v.s + ' ' : '') + v.r).join(' / ')) || '?') + '</span>') + '</td>' +
-        '<td class="' + (old ? 'bad' : 'mut') + '" title="Когда ты открывал его страницу">' + (s ? ago(s.t) : '') + '</td><td><a data-add="' + x.id + '" title="В очередь замен">＋</a></td></tr>';
+        '<td class="' + (old ? 'bad' : 'mut') + '" title="Когда ты открывал его страницу">' + (s ? ago(s.t) : '') + '</td><td>' + (sel.plan.some((p) => p.id === x.id) ? '<span class="mut" title="Уже в очереди замен">✓</span>' : '<a data-add="' + x.id + '" title="В очередь замен">＋</a>') + '</td></tr>';
     }).join('') + '</table></div>';
   }
   function planBox() {
@@ -5233,6 +5379,7 @@ var GW_BLEED = (function () {
     return own.map((p) => { const g = gun(p); return nick(p.name) + (g ? ' ' + (g.s && g.s !== '0' ? g.s : 'дальность ' + g.r) : ''); }).join(own.some(gun) ? ', ' : ' ') + ' вход';
   }
   function addPlan(id, name, foe) {
+    if (sel.plan.some((p) => p.id === id || key(p.name) === key(name))) return;   // уже в очереди
     const f = T.rng['u' + id], g = vars({ id, name })[0];
     sel.plan.push(g ? withGun({ id, name, foe: !!foe }, g) : { id, name, foe: !!foe, r: f ? f[0] : null });
   }
@@ -5293,7 +5440,7 @@ var GW_BLEED = (function () {
   window.addEventListener('storage', (e) => { if (e.key === GW_ROSTER.SEEN || e.key === GW_ROSTER.KEY) render(); });   // открыли страницу персонажа в другой вкладке
   window.addEventListener('pageshow', (e) => { if (e.persisted) render(); });
   gwOnDom(() => render(), 200);
-})();
+});
 
 // ======================================================================
 // 15. Панель настроек скрипта (не отключается)
@@ -5303,7 +5450,7 @@ var GW_BLEED = (function () {
 // Открыть можно и с любой страницы по адресу me.php#gw-settings, и из настроек подсветки в Outland.
 // Здесь: включение и выключение частей, общие параметры, перенос настроек и статистики
 // операций на другое устройство (файлом или строкой) и облако — синхронизация через свой GitHub Gist (по желанию).
-(function () {
+gwPart('Панель настроек скрипта', function () {
   'use strict';
   let panel = null, bg = null, note = null, cssEl = null;
   const PREFS = 'gw_prefs';
@@ -5394,7 +5541,7 @@ var GW_BLEED = (function () {
     for (const k in cur.settings) if (cur.settings[k] !== GW_DEFAULTS.settings[k]) out.settings[k] = cur.settings[k];
     for (const k in cur.config) if (!same(cur.config[k], GW_DEFAULTS.config[k])) out.config[k] = cur.config[k];
     try {
-      if (Object.keys(out.settings).length || Object.keys(out.config).length) localStorage.setItem(PREFS, JSON.stringify(out));
+      if (Object.keys(out.settings).length || Object.keys(out.config).length) gwSet(PREFS, JSON.stringify(out));
       else localStorage.removeItem(PREFS);
     } catch (e) {}
     dirty = true;
@@ -5463,7 +5610,7 @@ var GW_BLEED = (function () {
       if (!(v > 0) || s.bids[v] || (s.nav && s.nav[v])) continue;
       s.bids[v] = 1; s.n = (s.n || 0) + 1; added++;
     }
-    if (added) localStorage.setItem(key, JSON.stringify(s));
+    if (added) gwSet(key, JSON.stringify(s));
     return added;
   }
   // История операций: заодно дописываем в неё последние дни, если страницу операций ещё не открывали
@@ -5507,10 +5654,10 @@ var GW_BLEED = (function () {
   }
   function applyAll(data) {
     let n = 0, stats = '';
-    for (const k of KEYS) if (typeof data.keys[k] === 'string') { localStorage.setItem(k, data.keys[k]); n++; }
+    for (const k of KEYS) if (typeof data.keys[k] === 'string') { gwSet(k, data.keys[k]); n++; }
     if (data.st) {
       const r = mergeStats(jget(STATS, null), data.st);
-      localStorage.setItem(STATS, JSON.stringify(r.s));
+      gwSet(STATS, JSON.stringify(r.s));
       GW_OPS.absorb(r.s);
       stats = ', статистика объединена (новых записей архива: ' + r.added + ')';
     }
@@ -5569,7 +5716,7 @@ var GW_BLEED = (function () {
   const CLOUD = 'gw_cloud', JOB = 'gw_job', API = 'https://api.github.com';
   const CNAME = 'GWars: набор улучшений — синхронизация';
   const cget = () => { const c = jget(CLOUD, null); return c && c.tok ? c : null; };
-  const cput = (c) => localStorage.setItem(CLOUD, JSON.stringify(c));
+  const cput = (c) => gwSet(CLOUD, JSON.stringify(c));
   // Пока ждали ответ, запись могла измениться в другой вкладке — меняем только свои поля
   const cset = (tok, patch) => { const c = cget(); if (c && c.tok === tok) cput(Object.assign(c, patch)); };
   let cspHit = false;
@@ -5616,7 +5763,7 @@ var GW_BLEED = (function () {
     s.job = s.job || {}; s.pay = s.pay || {};
     for (const id in inc.job || {}) if ((inc.job[id].at || 1) > (s.job[id] ? s.job[id].at || 1 : 0)) s.job[id] = inc.job[id];
     for (const id in inc.pay || {}) if (!s.pay[id] || inc.pay[id][1] > s.pay[id][1]) s.pay[id] = inc.pay[id];
-    if (JSON.stringify(s) !== was) localStorage.setItem(JOB, JSON.stringify(s));
+    if (JSON.stringify(s) !== was) gwSet(JOB, JSON.stringify(s));
   }
   // Файл другого устройства → сюда
   function mergeCloud(c, d) {
@@ -5624,7 +5771,7 @@ var GW_BLEED = (function () {
     for (const k of CKEYS) {
       const x = (d.keys || {})[k];
       if (!x || !(x[1] > (c.kt[k] || 0))) continue;
-      if (typeof x[0] === 'string') localStorage.setItem(k, x[0]); else localStorage.removeItem(k);
+      if (typeof x[0] === 'string') gwSet(k, x[0]); else localStorage.removeItem(k);
       c.kt[k] = x[1]; c.kh[k] = typeof x[0] === 'string' ? gwHash(x[0]) : '';
       if (k === PREFS) readCur();
     }
@@ -5637,19 +5784,29 @@ var GW_BLEED = (function () {
       }
       const st = { e: (d.st.e || []).filter((x) => x[1] >= old), dev };
       const loc = jget(STATS, null), was = JSON.stringify(loc), r = mergeStats(loc, st), now = JSON.stringify(r.s);
-      if (now !== was) { localStorage.setItem(STATS, now); GW_OPS.absorb(r.s); }
+      if (now !== was) { gwSet(STATS, now); GW_OPS.absorb(r.s); }
     }
     if (d.h) GW_OPS.merge(d.h);
     for (const id in d.ofc || {}) mergeFights(d.ofc[id], id);
     if (d.job) mergeJob(d.job);
   }
   async function findGist(tok) {
-    const list = await api(tok, 'GET', '/gists?per_page=100');
-    const g = list.find((x) => x.description === CNAME);
-    if (g) return g.id;
+    for (let page = 1; page <= 30; page++) {                // GitHub отдаёт заметки по 100
+      const list = await api(tok, 'GET', '/gists?per_page=100&page=' + page), g = list.find((x) => x.description === CNAME);
+      if (g) return g.id;
+      if (list.length < 100) break;
+    }
     const made = await api(tok, 'POST', '/gists', { description: CNAME, public: false,
       files: { 'README.txt': { content: 'Здесь скрипт «GWars: набор улучшений» хранит данные для синхронизации устройств. Можно удалить — создастся заново.' } } });
     return made.id;
+  }
+  // Файл больше 1 МБ GitHub отдаёт обрезанным — целиком он лежит по отдельной ссылке
+  async function whole(f) {
+    if (!f.truncated) return f.content;
+    if (!/^https:\/\/gist\.githubusercontent\.com\//.test(f.raw_url || '')) throw new Error('нет ссылки на файл');
+    const r = await fetch(f.raw_url, { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' });
+    if (!r.ok) throw new Error('GitHub ответил ошибкой ' + r.status);
+    return r.text();
   }
   let syncing = false;
   async function sync() {
@@ -5669,21 +5826,23 @@ var GW_BLEED = (function () {
       c.gist = id;
       const mine = myFile(c.me), pre = 'gw-' + c.me + '-';
       touchFirst(c);
-      let devs = 1;
+      let devs = 1, lost = '';
       for (const name in g.files || {}) {
         if (!name.startsWith(pre) || name === mine) continue;
         const f = g.files[name];
-        if (!f || f.truncated) continue;
-        let d = null;
-        try { d = JSON.parse(f.content); } catch (e) { continue; }
+        if (!f) continue;
+        let text = null, d = null;
+        try { text = await whole(f); } catch (e) { lost = 'данные другого устройства не докачались (' + e.message + ')'; devs++; continue; }
+        try { d = JSON.parse(text); } catch (e) { continue; }
         mergeCloud(c, d);
         devs++;
       }
       for (const k of CKEYS) if (!c.kt[k] && localStorage.getItem(k) != null) c.kt[k] = 1;
       const text = packCloud(c), h = gwHash(text), had = g.files && g.files[mine];
       cset(tok, { gist: id, kh: c.kh, kt: c.kt, joined: 1, devs });
-      if (!had || gwHash(had.content || '') !== h) await api(tok, 'PATCH', '/gists/' + id, { files: { [mine]: { content: text } } });
-      cset(tok, { ph: h, ok: Date.now(), err: '', wait: 0 });
+      const same = had && (had.truncated ? c.ph === h : gwHash(had.content || '') === h);
+      if (!same) await api(tok, 'PATCH', '/gists/' + id, { files: { [mine]: { content: text } } });
+      cset(tok, { ph: h, ok: Date.now(), err: lost, wait: 0 });
     } catch (e) {
       // ключ не подходит — не стучимся, пока его не поменяют; остальное пробуем позже
       cset(tok, { err: e.message, wait: Date.now() + (e.status === 401 ? 864e5 : e.status === 403 || e.status === 429 ? 15 : 3) * (e.status === 401 ? 1 : 60000) });
@@ -5817,6 +5976,23 @@ var GW_BLEED = (function () {
     '#gws summary{cursor:pointer;font-weight:bold;padding:4px 0}#gws details{font-size:11px;margin-bottom:4px}#gws ol{margin:2px 0 6px;padding-left:20px}#gws li{margin:3px 0}' +
     '#gws .msg{font-size:11px;margin-top:4px}#gws button{font-size:12px}#gws .m{opacity:.7;font-size:11px}';
 
+  // Сбои, пропавшие места на страницах игры и заполненная память. Нет проблем — ничего не показываем
+  function healthBox() {
+    const list = gwProblems();
+    if (!list.length) return null;
+    const box = E('div', { id: 'gws-health', style: 'border:1px solid #cc0000;background:#fff5f0;border-radius:4px;padding:6px;margin:6px 0' }), out = E('div', { className: 'msg' });
+    const text = 'GWars: набор улучшений' + ver() + '\n' + list.join('\n') + '\n' + navigator.userAgent;
+    box.append(E('b', { style: 'color:#cc0000' }, '⚠ Не всё работает'), ...list.map((x) => E('div', { className: 'msg' }, x)),
+      E('div', { className: 'r' },
+        E('button', { onclick: async () => {
+          try { await navigator.clipboard.writeText(text); out.textContent = 'Скопировано, пришли это автору скрипта.'; }
+          catch (e) { out.replaceChildren(E('textarea', { value: text, readOnly: true })); }
+        } }, 'Скопировать для автора'),
+        E('button', { onclick: () => { const h = gwHealth(); h.err = {}; h.see = {}; delete h.full; gwHealthSave(); box.remove(); } }, 'Скрыть')), out);
+    return box;
+  }
+  const ver = () => (GW_VER ? ' ' + GW_VER : '');
+
   // Состав для замен: поле видно только при включённом режиме координатора
   function rosterBox() {
     const out = E('div', { className: 'msg' }), seen = E('div', { className: 'msg' });
@@ -5844,7 +6020,6 @@ var GW_BLEED = (function () {
   function open(at) {
     if (panel) return;
     if (!cssEl) { cssEl = E('style'); cssEl.textContent = CSS; (document.head || document.documentElement).appendChild(cssEl); }
-    const ver = (typeof GM_info !== 'undefined' && GM_info.script) ? ' ' + GM_info.script.version : '';
     note = E('div', { className: 'note', style: dirty ? '' : 'display:none' },
       'Изменения вступят в силу после перезагрузки страницы. ',
       E('button', { onclick: () => location.reload() }, 'Перезагрузить'));
@@ -5871,8 +6046,9 @@ var GW_BLEED = (function () {
     fields = [showCoord];
 
     panel = E('div', { id: 'gws' },
-      E('div', { className: 'h' }, 'Настройки скрипта' + ver, E('span', { className: 'x', title: 'Закрыть', onclick: close }, '✕')),
+      E('div', { className: 'h' }, 'Настройки скрипта' + ver(), E('span', { className: 'x', title: 'Закрыть', onclick: close }, '✕')),
       note,
+      healthBox(),
       E('div', { className: 's' }, 'Части скрипта'),
       GROUPS.map(([title, list]) => [
         E('div', { className: 'g' }, title),
@@ -5979,7 +6155,7 @@ var GW_BLEED = (function () {
     if (id) a.id = id;
     a.href = '#gw-settings';
     a.removeAttribute('onclick');
-    a.textContent = 'Настройки скрипта';
+    a.textContent = 'Настройки скрипта' + (gwProblems().length ? ' ⚠' : '');
     a.addEventListener('click', openFromMenu);
     return a;
   }
@@ -6046,4 +6222,4 @@ var GW_BLEED = (function () {
     }, true);
   }
   if (location.hash === '#gw-settings') open();
-})();
+});
