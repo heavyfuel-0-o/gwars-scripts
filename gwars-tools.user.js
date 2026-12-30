@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      5.73
+// @version      5.74
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата; 11) ярость и режим координатора в бою
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -64,7 +64,7 @@ function gwSet(k, v) {
   try { localStorage.setItem(k, v); done(); return; } catch (e) {
     if (!/quota/i.test(e.name + ' ' + e.message) && e.code !== 22 && e.code !== 1014) throw e;
     const bid = (/[?&]bid=(\d+)/.exec(location.search) || [])[1] || '-';
-    for (const x of Object.keys(localStorage)) if (/^gw_(bleed|coord|merc_closed|synd_bid)_\d+$/.test(x) && x !== k && !x.endsWith('_' + bid)) localStorage.removeItem(x);
+    for (const x of Object.keys(localStorage)) if (/^(gw_(bleed|coord|merc_closed|synd_bid)|gwMerc)_\d+$/.test(x) && x !== k && !x.endsWith('_' + bid)) localStorage.removeItem(x);
     try { localStorage.setItem(k, v); done(); return; } catch (e2) {
       gwHealth().full = { k, t: Date.now() };
       gwHealthSave();
@@ -82,6 +82,7 @@ function gwFrag(html) {
 // Сохранённые данные мог поменять кто угодно (перенос настроек, облако, сама страница): приводим к ожидаемому виду
 function gwNum(x) { return typeof x === 'number' && isFinite(x) ? x : 0; }
 function gwObj(x) { return x && typeof x === 'object' && !Array.isArray(x) ? x : {}; }
+function gwDay(x) { return typeof x === 'string' && /^\d{4}-\d\d-\d\d$/.test(x) && !isNaN(Date.parse(x + 'T00:00:00Z')); }   // настоящая дата «2026-12-31»
 function gwEsc(x) { return String(x).replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';'); }
 // Список проблем словами; пусто — всё в порядке
 function gwProblems() {
@@ -155,17 +156,18 @@ var GW_CONFIG = {
 var GW_DEFAULTS = { settings: Object.assign({}, GW_SETTINGS), config: JSON.parse(JSON.stringify(GW_CONFIG)) };
 gwPart('Настройки из памяти', function () {
   let p = {};
-  try { p = JSON.parse(localStorage.getItem('gw_prefs') || '{}') || {}; } catch (e) {}
+  try { p = gwObj(JSON.parse(localStorage.getItem('gw_prefs') || '{}')); } catch (e) {}
+  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
   // вписанное вручную значение, равное временному, не храним: иначе 13.5 осталось бы и после 8 января
   if (p.config && p.config.navRate === 13.5 && GW_CONFIG.navRate === 13.5) {
     delete p.config.navRate;
     try { gwSet('gw_prefs', JSON.stringify(p)); } catch (e) {}
   }
-  for (const k in p.settings || {}) if (k in GW_SETTINGS && typeof p.settings[k] === 'boolean') GW_SETTINGS[k] = p.settings[k];
+  for (const k in p.settings || {}) if (own(GW_SETTINGS, k) && typeof p.settings[k] === 'boolean') GW_SETTINGS[k] = p.settings[k];
   for (const k in p.config || {}) {
-    if (!(k in GW_CONFIG)) continue;
+    if (!own(GW_CONFIG, k)) continue;
     const v = p.config[k], d = GW_CONFIG[k];
-    if (Array.isArray(d) ? Array.isArray(v) : typeof v === typeof d) GW_CONFIG[k] = v;
+    if (Array.isArray(d)) { if (Array.isArray(v)) GW_CONFIG[k] = v.filter((x) => typeof x === 'string'); } else if (typeof v === typeof d) GW_CONFIG[k] = v;
   }
 });
 // Короткий отпечаток строки (два FNV-1a по 32 бита) — для переноса статистики без длинных текстов архива
@@ -280,8 +282,11 @@ var GW_OPS = gwPart('История операций', function () {
   function hist() {
     let h = null;
     try { h = JSON.parse(localStorage.getItem(HIST)); } catch (e) {}
-    h = h && typeof h === 'object' ? h : {};
-    h.r = h.r || {}; h.s = h.s || {};
+    h = gwObj(h);
+    for (const kind of ['r', 's']) {
+      h[kind] = gwObj(h[kind]);
+      for (const day of Object.keys(h[kind])) if (!gwDay(day) || !Array.isArray(h[kind][day])) delete h[kind][day];
+    }
     return h;
   }
   function merge(inc) {
@@ -289,7 +294,7 @@ var GW_OPS = gwPart('История операций', function () {
     let ch = false;
     for (const kind of ['r', 's']) for (const day in (inc && inc[kind]) || {}) {
       const v = inc[kind][day];
-      if (!/^\d{4}-\d\d-\d\d$/.test(day) || !Array.isArray(v)) continue;
+      if (!gwDay(day) || !Array.isArray(v)) continue;
       const was = h[kind][day] || [], now = F[kind].map((f, i) => Math.max(+was[i] || 0, +v[i] || 0));
       if (now.some((x) => x > 0) && now.join() !== was.join()) { h[kind][day] = now; ch = true; }
     }
@@ -315,12 +320,17 @@ var GW_ITEMS = gwPart('Предметы', function () {
   const KEY = 'gw_item_codes';
   const SNAP = 'AAT m.52=aat|ACE Helmet=acehelmet|AMR-2=amr2|APS 95=aps95|AR70/84 "Beretta"=ar70|Advanced Multitool=adv_multitool|Agram 2000=agram|BAR M22=bar|Barrett M468=m468|Beretta ARX-160=arx160|Beretta ARX-200=arx200|Beretta MX4=berettamx4|Bofors AK-5=bofors|Bor 7.62=bor762|Bora JNG-90=bora|Bushmaster M17s=m17s|CIS SR-88=sr88|CZ 700 M1=cz700|CZ SA Vz.58=cz_sa|CZ-805=cz805|Calico M960=calico|CamelBak Delta Vest=camelbak|Cessna 182=cessna|Colt 633=colt|Colt m636=colt636|Desert Eagle .50=eagle|EMI-эмиттер Nullwave=nullwave|EMP-A=emp_a|EMP-IR=emp_ir|EMP-IRS=emp_irs|EMP-S=emp_s|Enfield L1A1=l1a1|Enfield SA-80=enfield80|F&D Defence .308=fd308|F-Стимулятор=stim_f|FARA 83=fara83|FMG-9=fmg9|FMK-3=fmk3|FN SCAR Mk.16=fnscar|FN SLP=fnslp|FN-FAL=fnfal|FR-F2=f2|Falcon=falcon|FieldMaster IP100=fieldmaster|Frag Grenade MK-3=fg3l|G3-AA=g3aa|GL-06 40mm=gl06|GL1=sw_gl1|GL1-S=sw_gl1_sg|GPS Навигатор=gps|Gepard M3=gepard|Gilboa A.P.R.=gilboa|Greenbook=greenbook|HAWK 97=hawk|HG-78=hg78|HG-84=hg84|HK 417=hk417|HK MG-36=mg36|HK MR762=hk762|Heavy Vega Armour=hvarmour|HellsBreath=hellsbreath|Hummer H1=h1|IHPS Helmet=ihpshelmet|Jackhammer=jackhammer|Keppeler KS-V=ksv|L96 A1=l96|LF-57=lf57|Lexus GX470=lexus|M-16=m16|M-24 Light=m24|M-37=m37|M-60=m60|M-61 Volcano=m61|M-82 Valmet=m82|M14=m14|M14 Thermite=anm14|M16A2 Heavy Gun=m16a2|M202 FLASH=m202|M203=sw_m203|M249 SAW=saw|M3=m3|M34 Ph=m34ph|M67=m67|MDN=mdn|ME-85 Frag Grenade=me85|MG-45 Sturm=sturm|MG-95 ONYX=onyx|MM-1 40x46mm=mm1|MRX-81=mrx81|Mauser M-86=mauser|Mk-5 Frag Grenade=fg5|Mk-6 Frag Grenade=fg6|Mk-7 Frag Grenade=fg7|Mk-8 Black Dust=fg8bd|Multitool=multitool|NL 90=nl90|Neostead=neostead|NightTrace IR=ntir|Noreen ULR .338=ulr338|Nova Tactical=sgun2|OM50 Nemesis=om50|OTV Armour=otv_armour|PAS Helmet=pasfgt|PGM Ultima Ratio=ultima|PSG-1=psg|Phantom 812=phantom812|Police Rifle=police|Pro-Hunter Safari=prohunter|R10 HG=r10|Remington 870=remington|Remington R11=r11|Rising Sun T62=type62|Ruger BeerCat 22lr=rbcat|S-Стимулятор=stim_s|S.A.F=saf|S2 Tiger=tiger|S9 SMG .45=s9|SAW Airsoft MG=saw_airsoft|SG 541=sg541|SIG MG 710=sig710|SIG-550=sig|SPAS 12=spas12|SPAS 15=spas15|SR-100=sr100|SRM 1216=srm1216|SSG 550=ssg|STG-44=stg44|Savage 100FP=savage100fp|Savage 10FP=savage10fp|Scorpion EVO=scorpionevo|Spear SR-7=sr7|Spec Ops Vest=soarmour|Steyr AUG=steyr|Steyr IWS-2007=steyr_iws|Steyr Mpi 81=mpi81|Suomi M-1931=suomi|Synergic W-1=synergic|TRW LMR=trw|Tacticam X01=tacticam|Tikka T3 Tactical=tikka|Toyota Celica=celica|Type 67 HMG=type67|Type 95 MG=type95|UBL-37=sw_ubl37|UMP=ump|VZ-59 Heavy Gun=vz59|Vektor R4=vektor|Vektor SS-77=vektorss77|VersaMax Tactical=versamax|Vickers MG Light=vickers|Woodland Camo=woodland|XK-12 7.62=xk12|XM 806=xm806|XM-26 LSS=xm26|XM-312=xm312|Yamaha Virago=virago|i-Vision=ivision|mk48 Venom=venom|АRM "Галил"=galil|АКС=aks|Армейские ботинки=boots|Армейские сапоги=armyboots|Ботинки Alpingarde=alpingarde|Ботинки Desert Soldier=desertboots|Ботинки Forestmaster=fmboots|Ботинки Lockhood=lockhood|Ботинки SWAT Tactical=swatt_boots|Ботинки Special Field=sfieldboots|Ботинки Storm Recon=reconboots|Ботинки Коммандос=commboots|Ботинки штурмовика=shboots|Бронебойный комплект=up_damage|Бронежилет "Альфа"=armour_alpha|Бронежилет "Апекс"=apexarmour|Бронежилет 1-го класса=bronik1|Бронежилет 2-го класса=bronik2|Бронежилет Eclipse=eclipse|Бронежилет MKT=mkt_armour|Бронежилет SA-7=sarmour7|Броня 5 класса=bronik5|Броня 6 класса=bronik6|Броня 7 класса=bronik7|Велосипед=bike|Ветромер K4500=k4500|Винтовка FS2000=fs2000|Винтовка G3=g3|Винтовка M40=m40|ГМ-94=gm94|Граната F-1=grenade_f1|Гранатомёт=glauncher|Грузовик Mack=mack|ДГ-1=grenade_dg1|Десантный шлем=dhelmet|Детектор TNSense=tnsense|Дробовик Hunter=hunter|ЗПК "Кремень"=zpk|КОРД-6П50=kord|Камаз=kamaz|Камуфляж=mask2|Камуфляж Forest Ghost=forestghost|Камуфляжный плащ=mask1|Карабин R8=r8|Картофелемёт #2=potato2|Катер=boat2|Кевларовая броня=carmour|Кирзовые сапоги=kboots|Коктейль Молотова=molotov|Кольцо Grace=grace|Компас=compass|Комплект апгрейда брони=up_armour|Комплект апгрейда шлемов=up_helmet|Комплект брони ног=up_boots|МФИ-7=mfi7|Маска штурмовика=assaultmask|Маскхалат GSMask=gsmask|Маскхалат Ghost=ghostmask|Маскхалат KillSuit=killsuit|Маскхалат Shadow Squad=shadowsquad|Маскхалат Бархан=barhan|Модуль дальности=up_distance|Модуль скорострельности=up_shots|Морской паром=parom|Мотоцикл=motobike|НСВ=nsv|Напалм=napalm|Наушники «Desert Hunter»=dhphones|Нож OKC-3S=okc3s|ОР-1=lights|ОР-1С=lightss|ОР-1Т=lightst|ОР-2C=lightsm|Охотничий камуфляж=huntercamo|Очки S-Vision=svision|ПП Вихрь=vihr|ПП Каштан=kashtan|ПП Кедр=kedr|ПП Узи=uzi|ПП-19 Бизон=bizon|ПТРК "Корнет"=ptrk|Паракорд ПК-Т=paracord|Пейнтбольный маркер=pb_marker|Печенег=p41|Пистолет ТТ=ttgun|Подсумок Molle WF=mollebag|Пояс "Барсук"=barsuk|Пояс "Навигатор"=navibelt|Пояс инженера=engineerbelt|Пулемёт FN MAG=fnmag|Пулемёт HK MG-4=mg4|Пулемёт MG-3=mg3|Пулемёт ZB 53=zb53|Пустынный камуфляж=desertcamo|РГ-6 «Гном»=rg6|РГД-2=rgd2|РГД-2М=rgd2m|РГД-2С=rgd2s|РГД-5=rgd5|РГН=rgn|РГО-1=rgo|РКГ-3=rkg3|РПГ=rpg|Разгрузочный жилет=carryingvest|Рация Falcon=radio_falcon|Рация RadioRanger=radioranger|Рация SWAT-R1=swat_r1|Рогатка=rogatka|Рысь=rmb93|СВ-18 "Дозор"=sv18|СВД=svd|Сайга=saiga|Саперная лопатка=saperka|Страйкер=striker|Сувенирный патрон=bullet|ТОЗ-194=toz|Тактические наушники=theadset|Тепловизор DVS-100=dvs100|Тепловизор IR-Tec=irtec|Тепловизор IRT-7=irt7|Тепловизор PVS-15=pvs15|Тепловизор XTS-R=xtsr|Тяжелые щитки=hshields|Универсальная лопата=ushovel|Фляга HDF1=flask_hdf1|Фляга TF-141=flask_tf141|Фляга с виски=flask|Фонарь WL-21=wl21|Форт-401=fort401|Часы Бригадирские=watch_com|Широкий армейский пояс=armybelt2|Шлем "Defender"=defender|Шлем 3-го класса=helmet3|Шлем FAST-X=fastx|Шлем IBS=ibshelmet|Шлем Urban Ops=urbanops|Шлем М-1=m1helmet';
   const norm = (t) => t.replace(/\u00a0/g, ' ').replace(/[«»“”]/g, '"').replace(/\s+/g, ' ').trim().toLowerCase();
-  const map = new Map();
-  for (const pair of SNAP.split('|')) { const i = pair.lastIndexOf('='); map.set(norm(pair.slice(0, i)), pair.slice(i + 1)); }
-  let extra = {};
-  try { extra = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) {}
-  for (const k in extra) map.set(k, extra[k]);
+  let built = null, extra = {};
+  const codes = () => {                                   // нужен только на операциях и в статистике — строим при первом обращении
+    if (built) return built;
+    built = new Map();
+    for (const pair of SNAP.split('|')) { const i = pair.lastIndexOf('='); built.set(norm(pair.slice(0, i)), pair.slice(i + 1)); }
+    try { extra = gwObj(JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
+    for (const k of Object.keys(extra)) if (typeof extra[k] === 'string' && /^[\w-]+$/.test(extra[k])) built.set(k, extra[k]); else delete extra[k];
+    return built;
+  };
   if (location.pathname === '/stats.php') {
+    const map = codes();
     let added = 0;
     for (const a of document.querySelectorAll('a[href*="statlist.php?r="][href*="type=i"]')) {
       const name = a.textContent.trim();
@@ -331,7 +341,7 @@ var GW_ITEMS = gwPart('Предметы', function () {
     }
     if (added) try { gwSet(KEY, JSON.stringify(extra)); } catch (e) {}
   }
-  return { code: (name) => map.get(norm(name)) || '', norm };
+  return { code: (name) => codes().get(norm(name)) || '', norm };
 });
 
 gwSee('номер твоего персонажа', !!(GW_ME && GW_ME.id));
@@ -923,7 +933,14 @@ gwPart('Операции: статистика опыта / AP / Гб, комп�
 
   const SEP = '<tr><td class=gwsep colspan=5></td></tr>';
   const ui = { open: '', per: 'month', grp: '', mode: '', sort: 0, old: false, from: '', to: '', at: '' };
-  try { Object.assign(ui, JSON.parse(localStorage.getItem(HUI_KEY)) || {}); } catch (e) {}
+  try {                                                  // берём только известные значения: они попадают в разметку
+    const u = gwObj(JSON.parse(localStorage.getItem(HUI_KEY)));
+    const OK = { open: ['', 'raid', 'salv'], per: ['week', 'month', 'year', 'all', 'own'], grp: ['', 'day', 'week', 'month'], mode: ['', 'day', 'ap'] };
+    for (const k in OK) if (OK[k].includes(u[k])) ui[k] = u[k];
+    if (Number.isInteger(u.sort) && Math.abs(u.sort) <= 4) ui.sort = u.sort;
+    ui.old = !!u.old;
+    for (const k of ['from', 'to']) if (gwDay(u[k])) ui[k] = u[k];
+  } catch (e) {}
 
   function tableHtml(s, kind) {
     const T = TABLES[kind];
@@ -1574,7 +1591,7 @@ var GW_ROSTER = gwPart('Состав для замен', function () {
     return [g[0], g.slice(1)];
   }
   function parse(text) {                                  // → { by: {ник: {name, v: [варианты]}}, bad: [непонятое] }
-    const by = {}, bad = [];
+    const by = Object.create(null), bad = [];
     String(text || '').split(/\r?\n/).forEach((raw, i) => {
       if (!norm(raw)) return;
       const [name, guns] = split(raw.trim());
@@ -1671,7 +1688,7 @@ var GW_BT = gwPart('Разбор боя', function () {
     const guns = [];
     for (const x of el.querySelectorAll('a[href*="item.php"]')) {
       const n = norm(x.textContent), tr = x.closest('tr');
-      if (GREN.test(n) || (tr && tr.querySelector('img[src*="skill_combat_grenade"]'))) gren = gren || n;
+      if (GREN.test(n) || (tr && el.contains(tr) && tr.querySelector('img[src*="skill_combat_grenade"]'))) gren = gren || n;
       else if (GW_WRANGE.known(n)) guns.push({ n, r: GW_WRANGE.calc(n) });
     }
     // Мобильная карточка: иконка в строке каждого оружия; если в руках разное, пистолет или ПП — второстепенный.
@@ -3574,7 +3591,14 @@ gwPart('Outland: подсветка лута и покемонов', function ()
   };
   let cfg = clone(DEF);
   try { cfg = merge(clone(DEF), JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
-  if (!Array.isArray(cfg.custom)) cfg.custom = [];
+  // имя файла и цвет попадают в CSS и в адрес картинки: берём только то, что похоже на имя файла и на цвет
+  const okFile = (f) => typeof f === 'string' && /^[\w.-]+\.(gif|png|jpg)$/i.test(f), okColor = (c) => typeof c === 'string' && /^#[0-9a-f]{3,8}$/i.test(c);
+  cfg.custom = (Array.isArray(cfg.custom) ? cfg.custom : []).filter((c) => c && okFile(c.f));
+  for (const c of cfg.custom) if (!okColor(c.c)) c.c = '#FFFFFF';
+  for (const f of Object.keys(cfg.items)) {
+    if (!okFile(f) || !cfg.items[f] || typeof cfg.items[f] !== 'object') delete cfg.items[f];
+    else if (!okColor(cfg.items[f].c)) cfg.items[f].c = '#FFFFFF';
+  }
   delete cfg.pk.group.max;   // поле «до N шт.» убрано: групп больше 3 не бывает
   if (cfg.pk.single[3] && cfg.pk.single[3].min === 200) cfg.pk.single[3].min = 180;   // старый порог по умолчанию (сильнее 180% не бывает)
 
@@ -3597,8 +3621,6 @@ gwPart('Outland: подсветка лута и покемонов', function ()
       if (!byColor.has(c)) byColor.set(c, []);
       for (const p of PATHS) byColor.get(c).push(`img[src$="${p}${f}"]`);
     };
-    // имя файла и цвет попадают в CSS: берём только то, что похоже на имя файла и на цвет
-    const okFile = (f) => /^[\w.-]+\.(gif|png|jpg)$/i.test(f), okColor = (c) => /^#[0-9a-f]{3,8}$/i.test(c);
     for (const f in cfg.items) if (cfg.items[f] && cfg.items[f].on && okFile(f) && okColor(cfg.items[f].c)) add(f, cfg.items[f].c);
     for (const c of cfg.custom) if (c && c.on && okFile(c.f) && okColor(c.c)) add(c.f, c.c);
     const b = Math.max(1, Math.min(4, +cfg.border || 2));
@@ -3931,7 +3953,7 @@ gwPart('Outland: подсветка лута и покемонов', function ()
         const inp = E('input', { type: 'text', placeholder: 'имя.gif', style: 'width:120px' });
         return E('div', { className: 'r' }, inp, E('button', { onclick: () => {
           const f = inp.value.trim().replace(/^.*\//, '');
-          if (/^[\w.-]+\.(gif|png|jpg)$/i.test(f)) { cfg.custom.push({ f, c: '#FFFFFF', on: true }); save(); rebuild(); }
+          if (okFile(f)) { cfg.custom.push({ f, c: '#FFFFFF', on: true }); save(); rebuild(); }
         } }, '+ добавить'));
       })(),
 
@@ -4208,7 +4230,9 @@ gwPart('Навигатор: время до полной зарядки', functi
     }
   }
   run();
-  setInterval(run, 30000);
+  const tick = () => { if (!document.hidden) run(); };     // в фоновой вкладке не работаем, при возврате сразу обновляем
+  setInterval(tick, 30000);
+  document.addEventListener('visibilitychange', tick);
   if (isWalk) gwOnDom(() => { if (!document.getElementById('gwnavt')) run(); }, 0);
 });
 
@@ -4546,7 +4570,9 @@ gwPart('Outland: где работаешь, когда зарплата и во 
   }
   run();
   gwOnDom(run, 0);                // после шага страница рисуется заново
-  setInterval(run, 20000);
+  const tick = () => { if (!document.hidden) run(); };     // в фоновой вкладке не работаем, при возврате сразу обновляем
+  setInterval(tick, 20000);
+  document.addEventListener('visibilitychange', tick);
 });
 
 // ======================================================================
@@ -5060,7 +5086,31 @@ gwPart('Режим координатора: сводка по командам,
     }
     return res;
   }
-  const score = (plan) => simulate(plan).reduce((s, x) => s + (x.p.foe ? 0 : x.hit.length + (x.hit.length ? 0.01 : 0)), 0);
+  // Оценка очереди для подбора: сколько врагов достанут свои. Тот же расчёт, что в simulate, но без промежуточных
+  // списков: подбор вызывает его тысячи раз
+  function score(plan) {
+    const mine = T.side === 'red', he = mine ? 'blue' : 'red';
+    if (!T.base) {
+      const num = (l) => l.map((f) => f.pos).filter((x) => x !== null), our = num(T.our), foe = num(T.foe);
+      T.base = { red: Math.max(...(mine ? our : foe)), blue: Math.min(...(mine ? foe : our)), foe: T.foe.map((f) => +f.pos) };
+    }
+    let red = T.base.red, blue = T.base.blue;
+    const foes = T.base.foe.slice(), at = [];
+    for (const p of plan) {
+      if (red === -Infinity || blue === Infinity || p.r === null || p.r === '') continue;
+      const h = (red + blue) / 2, c = T.up === undefined ? (h < 0 ? -Math.ceil(-h) : Math.ceil(h)) : T.up ? Math.ceil(h) : Math.floor(h);
+      const side = p.foe ? he : T.side, pos = GW_BT.spot(c, side, +p.r);
+      if (side === 'red') { if (pos > red) red = pos; } else if (pos < blue) blue = pos;
+      if (p.foe) foes.push(pos); else at.push(pos, p.far || +p.r);
+    }
+    let sum = 0;
+    for (let i = 0; i < at.length; i += 2) {
+      let n = 0;
+      for (const e of foes) if (Math.abs(e - at[i]) <= at[i + 1]) n++;
+      if (n) sum += n + 0.01;
+    }
+    return sum;
+  }
   function bestOrder(plan) {                              // свои переставляются, вошедшие враги остаются на своих местах
     const own = plan.filter((p) => !p.foe && p.r !== null && p.r !== '');
     if (own.length < 2) return plan;
