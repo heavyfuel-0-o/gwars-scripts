@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      5.76
+// @version      5.77
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата; 11) ярость и режим координатора в бою
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -3540,7 +3540,7 @@ gwPart('Outland: подсветка лута и покемонов', function ()
   ];
   // файл, название, группа, включён по умолчанию
   const ITEMS = [
-    ['jay.png', 'Джей (покупает урожай)', 'npc', 1], ['bob.png', 'Боб (покупает урожай)', 'npc', 1],
+    ['jay.png', 'Джей (покупает урожай)', 'npc', 1], ['gangster.gif', 'Боб (покупает урожай)', 'npc', 1],
     ['cash.gif', 'Сейф', 'top', 1], ['expbook.gif', 'Книга опыта', 'top', 1],
     ['box.gif', 'Ящик', 'top', 1], ['coconut.gif', 'Кокос', 'top', 1],
     ['mushroom.gif', 'Гриб', 'buff', 1], ['rwater.gif', 'Вода', 'buff', 1], ['energydrink.gif', 'Энергетик', 'buff', 1],
@@ -3555,7 +3555,8 @@ gwPart('Outland: подсветка лута и покемонов', function ()
     ['helmet2.gif', 'Шлем', 'junk', 0], ['heavyboots.gif', 'Ботинки', 'junk', 0], ['tbelt.gif', 'Пояс', 'junk', 1],
     ['hk53.gif', 'HK-53', 'junk', 0], ['old_rgd5.gif', 'Ржавая РГД-5', 'junk', 0],
   ];
-  const TRADER = /^(?:jay|bob)\.\w+$/i;
+  // Торговцы: файл → класс, который npcs() ставит на клетку по имени из данных карты («Bob [NPC]»)
+  const NPC = { 'jay.png': 'gwjay', 'gangster.gif': 'gwbob' };
   const GCOL = Object.fromEntries(GROUPS.map(g => [g[0], g[2]]));
 
   // Цвета покемонов: одиночные — шкала «тепла» от жёлтого к бордовому,
@@ -3623,18 +3624,17 @@ gwPart('Outland: подсветка лута и покемонов', function ()
     const byColor = new Map();
     const add = (f, c) => {
       if (!byColor.has(c)) byColor.set(c, []);
-      // торговцев ищем по имени в любой папке, с любым расширением и регистром: jay.png, Jay.gif …
-      if (TRADER.test(f)) byColor.get(c).push(`img[src*="/${f.replace(/\.\w+$/, '')}." i]`);
-      else for (const p of PATHS) byColor.get(c).push(`img[src$="${p}${f}"]`);
+      if (NPC[f]) byColor.get(c).push('img.' + NPC[f]);
+      for (const p of PATHS) byColor.get(c).push(`img[src$="${p}${f}"]`);
     };
     for (const f in cfg.items) if (cfg.items[f] && cfg.items[f].on && okFile(f) && okColor(cfg.items[f].c)) add(f, cfg.items[f].c);
     for (const c of cfg.custom) if (c && c.on && okFile(c.f) && okColor(c.c)) add(c.f, c.c);
-    const b = Math.max(1, Math.min(4, +cfg.border || 2));
+    const b = Math.max(1, Math.min(4, +cfg.border || 2)), sell = cfg.items['gangster.gif'] ? cfg.items['gangster.gif'].c : '#FF0090';
     const css = [...byColor].map(([c, sels]) => sels.join(',') +
       `{box-sizing:border-box!important;border:${b}px solid ${c}!important;` +
       (cfg.glow ? `box-shadow:0 0 5px ${c}!important;` : '') + '}').join('\n') + anchorCss() +
-      (cfg.sellSpot ? `\nimg.gwsell{outline:${b}px solid ${cfg.items['jay.png'].c};outline-offset:-${b}px` +
-        (cfg.glow ? `;box-shadow:0 0 5px ${cfg.items['jay.png'].c}` : '') + '}' : '');
+      (cfg.sellSpot ? `\nimg.gwsell{outline:${b}px solid ${sell};outline-offset:-${b}px` +
+        (cfg.glow ? `;box-shadow:0 0 5px ${sell}` : '') + '}' : '');
     if (css !== lootCss) lootStyle.textContent = lootCss = css;   // стили не изменились — страницу не перекрашиваем
   }
 
@@ -3706,6 +3706,30 @@ gwPart('Outland: подсветка лута и покемонов', function ()
       if (near >= 2) img.src = HATCH_IMG;
       else { img.style.outline = '2px dashed #7a4a1a'; img.style.outlineOffset = '-2px'; }
     }
+  }
+
+  // ---------- торговцы по имени ----------
+  // Игра держит всех, кто на карте, в переменной страницы users: x, y, type, info. У торговцев type 'item', info «Bob [NPC]».
+  // Клетка: на ПК у картинки есть overat(x,y), на телефоне x и y считаются от левой верхней клетки карты.
+  function npcs() {
+    const all = Array.isArray(window.users) ? window.users : [];
+    const found = new Map();
+    let zero = null;
+    for (const u of all) {
+      const m = u && typeof u.info === 'string' && /^\s*(Jay|Bob)\b.*\[NPC\]/i.exec(u.info);
+      if (!m || !Number.isInteger(u.x) || !Number.isInteger(u.y)) continue;
+      let img = document.querySelector(`img[onmouseover*="overat(${u.x},${u.y})"]`);
+      if (!img && document.getElementById('pda_walking_table')) {
+        if (!zero) {
+          const q = /^img_(m?)(\d+)_(m?)(\d+)$/.exec((document.querySelector('#pda_walking_table img[id^="img_"]') || {}).id || '');
+          zero = q ? [(q[1] ? -1 : 1) * q[2], (q[3] ? -1 : 1) * q[4]] : [NaN, NaN];
+        }
+        img = u.x < 0 || u.y < 0 ? null : document.getElementById(cellId(u.x + zero[0], u.y + zero[1]));
+      }
+      if (img) found.set(img, 'gw' + m[1].toLowerCase());
+    }
+    for (const i of document.querySelectorAll('img.gwjay, img.gwbob')) if (!found.has(i)) i.classList.remove('gwjay', 'gwbob');
+    for (const [img, c] of found) if (!img.classList.contains(c)) { img.classList.add(c); if (!img.title) img.title = c === 'gwjay' ? 'Джей' : 'Боб'; }
   }
 
   // ---------- где продать урожай ----------
@@ -4023,7 +4047,7 @@ gwPart('Outland: подсветка лута и покемонов', function ()
   // ---------- запуск ----------
   prep();
   applyLoot();
-  const onStep = () => { scan(); place(); align(); hatches(); sellSpot(); takeUnder(); };
+  const onStep = () => { scan(); place(); align(); hatches(); npcs(); sellSpot(); takeUnder(); };
   onStep();
   // При шаге игра подменяет содержимое body одной операцией: красим новые плашки и возвращаем
   // ссылку сразу, до отрисовки кадра. Повтор через 60 мс — страховка; если всё уже раскрашено, он ничего не делает.
