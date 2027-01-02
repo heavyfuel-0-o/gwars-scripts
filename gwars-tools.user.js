@@ -2,7 +2,7 @@
 // @name         GWars: набор улучшений
 // @namespace    gwars
 // @author       0_о (https://www.gwars.io/info.php?id=2263840), синдикат #3965 «Лупни»; написан вместе с Claude Opus 5.5
-// @version      5.75
+// @version      5.76
 // @description  1) кнопка «закрыть наймов» в боях синдиката; 2) статистика и компактный вид операций; 3) недвижимость синдиката: фильтр по местам и острову; 4) расстояние и HP в меню цели NPC; 5) индикатор наёмников в логе боя и подсветка списка боёв; 6) напоминание вернуть БелАЗ на базу; 7) выбор типов складских рейдов; 8) подсветка врагов под кровотечением; 9) сортировка ресурсов по секторам; 10) кнопка автопрокрутки чата; 11) ярость и режим координатора в бою
 // @match        https://*.gwars.io/*
 // @exclude      https://images.gwars.io/*
@@ -3529,6 +3529,7 @@ gwPart('Outland: подсветка лута и покемонов', function ()
 
   const PATHS = ['images.gwars.io/q-bn/', 'images.gwars.io/q-new/'];
   const GROUPS = [
+    ['npc',  'Торговцы',  '#FF0090'],
     ['top',  'Ценное',    '#FFC400'],
     ['buff', 'Баффы',     '#E040FB'],
     ['stim', 'Стимпаки',  '#18FFFF'],
@@ -3539,6 +3540,7 @@ gwPart('Outland: подсветка лута и покемонов', function ()
   ];
   // файл, название, группа, включён по умолчанию
   const ITEMS = [
+    ['jay.png', 'Джей (покупает урожай)', 'npc', 1], ['bob.png', 'Боб (покупает урожай)', 'npc', 1],
     ['cash.gif', 'Сейф', 'top', 1], ['expbook.gif', 'Книга опыта', 'top', 1],
     ['box.gif', 'Ящик', 'top', 1], ['coconut.gif', 'Кокос', 'top', 1],
     ['mushroom.gif', 'Гриб', 'buff', 1], ['rwater.gif', 'Вода', 'buff', 1], ['energydrink.gif', 'Энергетик', 'buff', 1],
@@ -3553,6 +3555,7 @@ gwPart('Outland: подсветка лута и покемонов', function ()
     ['helmet2.gif', 'Шлем', 'junk', 0], ['heavyboots.gif', 'Ботинки', 'junk', 0], ['tbelt.gif', 'Пояс', 'junk', 1],
     ['hk53.gif', 'HK-53', 'junk', 0], ['old_rgd5.gif', 'Ржавая РГД-5', 'junk', 0],
   ];
+  const TRADER = /^(?:jay|bob)\.\w+$/i;
   const GCOL = Object.fromEntries(GROUPS.map(g => [g[0], g[2]]));
 
   // Цвета покемонов: одиночные — шкала «тепла» от жёлтого к бордовому,
@@ -3560,6 +3563,7 @@ gwPart('Outland: подсветка лута и покемонов', function ()
   const DEF = {
     border: 2, glow: true,
     anchor: 2,                 // мобильная версия: якорь крупнее во столько раз (1 — как в игре)
+    sellSpot: true,            // отмечать клетку из строки «Вы можете продать урожай из схрона в …»
     hatches: true,             // показывать на карте скрытые люки (список HATCHES ниже)
     takeUnder: true,           // мобильная версия: кнопка «Взять» — сразу под стрелками навигации
     align: true,               // мобильная версия: сдвигать плашки вместе с картой, если она по центру широкого экрана
@@ -3619,14 +3623,18 @@ gwPart('Outland: подсветка лута и покемонов', function ()
     const byColor = new Map();
     const add = (f, c) => {
       if (!byColor.has(c)) byColor.set(c, []);
-      for (const p of PATHS) byColor.get(c).push(`img[src$="${p}${f}"]`);
+      // торговцев ищем по имени в любой папке, с любым расширением и регистром: jay.png, Jay.gif …
+      if (TRADER.test(f)) byColor.get(c).push(`img[src*="/${f.replace(/\.\w+$/, '')}." i]`);
+      else for (const p of PATHS) byColor.get(c).push(`img[src$="${p}${f}"]`);
     };
     for (const f in cfg.items) if (cfg.items[f] && cfg.items[f].on && okFile(f) && okColor(cfg.items[f].c)) add(f, cfg.items[f].c);
     for (const c of cfg.custom) if (c && c.on && okFile(c.f) && okColor(c.c)) add(c.f, c.c);
     const b = Math.max(1, Math.min(4, +cfg.border || 2));
     const css = [...byColor].map(([c, sels]) => sels.join(',') +
       `{box-sizing:border-box!important;border:${b}px solid ${c}!important;` +
-      (cfg.glow ? `box-shadow:0 0 5px ${c}!important;` : '') + '}').join('\n') + anchorCss();
+      (cfg.glow ? `box-shadow:0 0 5px ${c}!important;` : '') + '}').join('\n') + anchorCss() +
+      (cfg.sellSpot ? `\nimg.gwsell{outline:${b}px solid ${cfg.items['jay.png'].c};outline-offset:-${b}px` +
+        (cfg.glow ? `;box-shadow:0 0 5px ${cfg.items['jay.png'].c}` : '') + '}' : '');
     if (css !== lootCss) lootStyle.textContent = lootCss = css;   // стили не изменились — страницу не перекрашиваем
   }
 
@@ -3698,6 +3706,23 @@ gwPart('Outland: подсветка лута и покемонов', function ()
       if (near >= 2) img.src = HATCH_IMG;
       else { img.style.outline = '2px dashed #7a4a1a'; img.style.outlineOffset = '-2px'; }
     }
+  }
+
+  // ---------- где продать урожай ----------
+  // Игра сама пишет под картой сектор и GPS: «Вы можете продать урожай из схрона в Green Parks [4][62,83]»
+  function sellSpot() {
+    const old = document.querySelector('img.gwsell');
+    let img = null;
+    if (cfg.sellSpot) {
+      const line = [...document.querySelectorAll('i')].find((e) => /продать\s+урожай/.test(e.textContent));
+      const m = line && /\sв\s+(\S.*?)\s*\[(\d+)\s*,\s*(\d+)\]/.exec(line.textContent.replace(/\s+/g, ' ').replace(/^.*продать урожай(?: из схрона)?/, ''));
+      const me = m && where(), bare = (t) => t.toLowerCase().replace(/\[[^\]]*\]/g, '').replace(/\s+/g, ' ').trim();   // без «[G]» и «[4]»
+      if (me && bare(m[1]) === bare(me.name)) img = document.getElementById(cellId(m[2] - me.x, m[3] - me.y));
+    }
+    if (old && old !== img) old.classList.remove('gwsell');
+    if (!img || img === old) return;
+    img.classList.add('gwsell');
+    if (!img.title) img.title = 'Здесь можно продать урожай из схрона';
   }
 
   // ---------- кнопка «Взять» под стрелками (мобильная версия) ----------
@@ -3778,7 +3803,7 @@ gwPart('Outland: подсветка лута и покемонов', function ()
     clearTimeout(storeTimer); storeTimer = 0;
     try { gwSet(KEY, JSON.stringify(cfg)); } catch (e) {}
   }
-  function applyAll() { frame = 0; prep(); applyLoot(); align(); scan(); previews.forEach(f => f()); }
+  function applyAll() { frame = 0; prep(); applyLoot(); align(); scan(); sellSpot(); previews.forEach(f => f()); }
   function save() {
     if (!frame) frame = raf(applyAll);
     clearTimeout(storeTimer); storeTimer = setTimeout(store, 300);
@@ -3932,6 +3957,7 @@ gwPart('Outland: подсветка лута и покемонов', function ()
       E('div', { className: 'r' }, 'Рамка', num(cfg, 'border'), 'px', E('label', null, chk(cfg, 'glow'), 'свечение')),
       E('div', { className: 'r' }, 'Якорь в мобильной версии: крупнее в', num(cfg, 'anchor', 0.5), 'раза (1 — как в игре)'),
       E('div', { className: 'r' }, E('label', null, chk(cfg, 'align'), 'Мобильная версия: ставить плашки над ботами, когда карта по центру широкого экрана')),
+      E('div', { className: 'r' }, E('label', null, chk(cfg, 'sellSpot'), 'Отмечать клетку, где можно продать урожай из схрона')),
       E('div', { className: 'r' }, E('label', null, chk(cfg, 'hatches'), 'Показывать скрытые люки (Army Base U/4 ↔ West Cape)')),
       E('div', { className: 'r' }, E('label', null, chk(cfg, 'takeUnder'), 'Мобильная версия: кнопка «Взять» под стрелками')),
       GROUPS.map(([g, name, gc]) => {
@@ -3997,7 +4023,7 @@ gwPart('Outland: подсветка лута и покемонов', function ()
   // ---------- запуск ----------
   prep();
   applyLoot();
-  const onStep = () => { scan(); place(); align(); hatches(); takeUnder(); };
+  const onStep = () => { scan(); place(); align(); hatches(); sellSpot(); takeUnder(); };
   onStep();
   // При шаге игра подменяет содержимое body одной операцией: красим новые плашки и возвращаем
   // ссылку сразу, до отрисовки кадра. Повтор через 60 мс — страховка; если всё уже раскрашено, он ничего не делает.
@@ -4322,6 +4348,7 @@ gwPart('База синдиката: «Положить / Вернуть» на�
 //  • страницу объекта — «выдача (з/п): 11:42» и есть ли ты в списке работников; то же читаем
 //    из всплывающего окна игры (#pipbar), на какой бы странице его ни открыли.
 // Зарплата и бонусы за час работы приходят раз в час в одну и ту же минуту — храним минуту по объектам.
+//  • ответ «Вы успешно приняты на работу»: в список работников игра вносит только после обновления страницы.
 // Если после устройства главную не открывали, конец считаем от нажатия «Работать N часов» и пишем с «≈».
 // Время — игровое (UTC+3), как в шапке Outland. Хранится в localStorage gw_job, у каждого персонажа своё.
 gwPart('Outland: где работаешь, когда зарплата и во сколько конец работы', function () {
@@ -4360,14 +4387,15 @@ gwPart('Outland: где работаешь, когда зарплата и во 
 
   // Мобильная страница объекта: игра кладёт список работников в скрипт, но на экран не выводит.
   // Добавляем под «Премия … выдача» кнопку «Работники: 4» — список раскрывается тут же.
+  let addMe = () => {};
   function workers(scr) {
     if (document.getElementById('workers') || document.getElementById('gwworkers')) return;   // на ПК список есть
     const m = /innerHTML\s*=\s*'((?:\\[\s\S]|[^'\\])*)'/.exec(scr);
     const td = [...document.querySelectorAll('td')].find((t) => !t.querySelector('td') && /Премия:[\s\S]*выдача:/.test(t.textContent));
-    if (!m || !td) return;
-    const doc = new DOMParser().parseFromString(m[1].replace(/\\(.)/g, '$1'), 'text/html');       // только разбираем, не вставляем
+    if (!td) return;
+    const doc = new DOMParser().parseFromString((m ? m[1] : '').replace(/\\(.)/g, '$1'), 'text/html');       // только разбираем, не вставляем
     const box = document.createElement('div'), list = document.createElement('div');
-    let n = 0, synd = null;
+    let n = 0, synd = null, mine = false;
     for (const a of doc.querySelectorAll('a[href]')) {
       const href = a.getAttribute('href').replace(/\s+/g, '');
       const img = a.querySelector('img');
@@ -4389,13 +4417,12 @@ gwPart('Outland: где работаешь, когда зарплата и во 
       const u = document.createElement('a'), b = document.createElement('b');
       u.href = href;
       b.textContent = a.textContent.trim();
-      if (+id === me) b.style.color = '#009900';                                             // себя — зелёным, как на ПК
+      if (+id === me) { b.style.color = '#009900'; mine = true; }                            // себя — зелёным, как на ПК
       u.append(b);
       row.append(u);
       list.append(row);
       n++; synd = null;
     }
-    if (!n) return;
     const btn = document.createElement('a');
     btn.href = '#';
     btn.className = 'greenbutton';
@@ -4407,19 +4434,36 @@ gwPart('Outland: где работаешь, когда зарплата и во 
     btn.addEventListener('click', (e) => { e.preventDefault(); list.hidden = !list.hidden; label(); });
     box.id = 'gwworkers';
     box.append(btn, list);
-    td.append(box);
+    if (n) td.append(box);
+    // только что устроились: игра добавит в список после обновления страницы, а мы — сразу
+    addMe = () => {
+      if (mine) return;
+      mine = true;
+      const row = document.createElement('div'), u = document.createElement('a'), b = document.createElement('b');
+      row.style.padding = '3px 0';
+      u.href = '/info.php?id=' + me;
+      b.textContent = GW_ME.nick || 'Ты';
+      b.style.color = '#009900';
+      u.append(b); row.append(u); list.append(row);
+      n++; label();
+      if (!box.parentNode) td.append(box);
+    };
   }
 
   // ---------- объект: своя страница или всплывающее окно ----------
-  // root — где искать (вся страница или окно). Возвращает скрипт со списком работников, если он есть.
+  // Ответ игры на «Работать N часов» приходит на ту же страницу, без перезагрузки
+  const HIRED = /^\s*Вы успешно приняты на работу/;
+  const hired = (root) => /Вы успешно приняты на работу/.test(root.textContent) &&
+    [...root.querySelectorAll('b, font, span, center, div, td')].some((e) => HIRED.test(e.textContent) && !e.closest('[id*="chat"]'));
+  // root — где искать (вся страница или окно).
   function readObj(root, id, name) {
     const s = load(), before = JSON.stringify(s);
     const m = /выдача(?:\s+з\/п)?:\s*\d{1,2}:(\d\d)/.exec(root.textContent);
     if (m && !(s.pay[id] && s.pay[id][0] === +m[1])) s.pay[id] = [+m[1], Date.now()];
     // полный список работников лежит в скрипте (кнопка «показать всех»), на ПК себя видно и в самом списке
     const scr = [...root.querySelectorAll('script')].map((x) => x.textContent).find((t) => /function show_workers_list/.test(t));
-    const box = root.querySelector('#workers');
-    if (scr || box) {
+    const box = root.querySelector('#workers'), said = hired(root);
+    if (scr || box || said) {
       const self = new RegExp('info\\.php\\?\\s*id=' + me + '(?!\\d)');
       const here = self.test(scr || '') || !!box && [...box.querySelectorAll('a[href]')].some((a) => self.test(a.getAttribute('href')));
       const j = s.job[me], active = j && j.id === id && (!j.end || j.end > Date.now());
@@ -4429,12 +4473,17 @@ gwPart('Outland: где работаешь, когда зарплата и во 
       const ok = t && t.me === me && t.id === id && Date.now() - t.at < 10 * MIN;
       // срок известен с точностью до минуты: устроиться снова игра может дать чуть раньше нашего расчёта
       const again = over && ok && j.end && t.at > j.end - 2 * MIN;
-      if (here && (!active || again)) {
+      const mineTry = t && t.me === me && t.id === id;
+      if (said && !(mineTry && t.ok && Date.now() - t.ok < 180 * MIN)) {                      // каждое устройство учитываем один раз
+        const now = Date.now();
+        if (ok || !active || over) s.job[me] = { id, name, end: ok ? now + t.h * 60 * MIN : 0, approx: 1 };
+        s.tryAt = { me, id, h: ok ? t.h : 0, at: ok ? t.at : now, ok: now };
+      } else if (here && (!active || again)) {
         s.job[me] = { id, name, end: ok ? t.at + t.h * 60 * MIN : 0, approx: 1 };
-      } else if (!here && active && !over) s.job[me] = { none: 1 };
+      } else if (!here && active && !over && !said && !(mineTry && t.ok && Date.now() - t.ok < 3 * MIN)) s.job[me] = { none: 1 };
+      if (said) addMe();
     }
     if (JSON.stringify(s) !== before) save(s);
-    return scr;
   }
   // номер объекта во всплывающем окне: из формы работы или ссылки на атаку здания
   function pipObj() {
@@ -4445,8 +4494,16 @@ gwPart('Outland: где работаешь, когда зарплата и во 
   }
   const pageObj = isObj ? +((/[?&]id=(\d+)/.exec(location.search) || [])[1] || 0) : 0;
   if (pageObj) {
-    const scr = readObj(document.body, pageObj, document.title.replace(/\s+в\s+\[.*$/, '').trim());   // «Шахта в [G] Klamath :: GWars.io»
-    if (scr) workers(scr);
+    const scr = [...document.querySelectorAll('script')].map((x) => x.textContent).find((t) => /function show_workers_list/.test(t));
+    workers(scr || '');
+    const read = () => readObj(document.body, pageObj, document.title.replace(/\s+в\s+\[.*$/, '').trim());   // «Шахта в [G] Klamath :: GWars.io»
+    read();
+    const ans = document.getElementById('workload_div');                 // сюда игра кладёт ответ на «Работать N часов»
+    if (ans) {
+      let timer = 0;
+      new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(() => { if (hired(ans)) read(); }, 50); })
+        .observe(ans, { childList: true, subtree: true, characterData: true });
+    }
   }
   if (pip) {
     let timer = 0;
@@ -5546,7 +5603,7 @@ gwPart('Панель настроек скрипта', function () {
       ['moneyHint', 'Поля сумм: подсказка «1 250 000»'],
     ]],
     ['Прочее', [
-      ['outlandColors', 'Outland: подсветка лута и покемонов (цвета — на странице Outland)'],
+      ['outlandColors', 'Outland: подсветка лута и покемонов, торговцев (цвета — на странице Outland)'],
       ['basePutReverse', 'База синдиката: список «положить» в обратном порядке'],
       ['baseStoreTop', 'База синдиката: «Положить / Вернуть» над списком склада'],
       ['bunkerNoSynd', 'Outland: у бункера «позвать синдикат» по умолчанию снята'],
